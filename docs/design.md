@@ -185,7 +185,7 @@ Notice fragments:
 - `enRouteFeed: 'format_changed'`: "The FAA en-route feed returned a format this server does not read, so Airspace Flow Programs are missing from this list; faa_delays_get_operations_plan names the en-route initiatives the FAA plans."
 - Filtered, `shown = 0`, `totalActive > 0`: only types from readable feeds enter the empty-result notice. For example, "No active `ground_stop` events; `N` other events are active (see countsByType) — call faa_delays_list_active_events without event_types to see them."
 - If airport rows or sections were unreadable, the filtered notice states what was found in the readable rows. The nationwide all-clear requires complete reads. A readable en-route feed can independently confirm zero AFPs.
-- `totalActive = 0` and `enRouteFeed: 'ok'`: "The FAA reports no active traffic management events nationwide. Call faa_delays_get_operations_plan for programs expected later today."
+- `totalActive = 0`, `enRouteFeed: 'ok'`, and neither feed had skipped rows or unreadable sections: "The FAA reports no active traffic management events nationwide. Call faa_delays_get_operations_plan for programs expected later today."
 - Filter includes `airspace_flow_program`, none active, `enRouteFeed: 'ok'`: "No Airspace Flow Programs are active; en-route constraints the FAA expects later are in faa_delays_get_operations_plan."
 - A returned `arrival_delay`/`departure_delay` row's `updatedAt` is more than 6 h older than `fetchedAt`, one fragment per row in sort order, the same wording as `faa_delays_get_airport_status`: "`ORD` departure delay was last updated `N` h ago; the FAA feed can keep a delay entry after it lapses." Rows the `event_types` filter excluded are not checked.
 - A returned `airport_closure`/`closure_notam` row has `inEffect: false`, one fragment per row in sort order, the same daily-window wording as `faa_delays_get_airport_status`. Rows the `event_types` filter excluded are not checked.
@@ -219,7 +219,7 @@ Enrichment: `notice?`, fragments joined:
 
 - Both NAS Status lists empty with no unreadable-section diagnostics: "The NAS Status feed lists no terminal or en-route planned programs. faa_delays_list_active_events shows what is active now."
 - `advisory` absent: "The feed carried no advisory link for this plan, so planned Airspace Flow Programs are unavailable."
-- The linked advisory is missing, lacks a readable send time, or cannot be fetched. The plan retains its items and the notice explains why `sentAt` is absent.
+- If the linked advisory is missing or cannot be fetched, the plan retains its feed items and the notice explains why both advisory-derived fields are absent. On a readable page, an unavailable signature or planned AFP section gets its own notice.
 - Announcements leg failed: "ATCSCC announcements are omitted because that FAA list could not be read."
 - Feed rows were skipped by the parser (plan and announcements combined): "`N` FAA feed rows could not be read and were skipped." (singular for one row)
 
