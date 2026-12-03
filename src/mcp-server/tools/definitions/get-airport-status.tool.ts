@@ -616,8 +616,16 @@ export const getAirportStatus = tool('faa_delays_get_airport_status', {
       notices.push(
         'Call faa_delays_get_airport_status again with omittedAirports as airports to process the remainder.',
       );
-    if (airports.every((row) => row.status === 'no_active_events')) {
+    const quietAirports = airports
+      .filter((row) => row.status === 'no_active_events')
+      .map((row) => row.airportId);
+    if (quietAirports.length === airports.length) {
       notices.push('None of the processed airports has an active FAA traffic management event.');
+    }
+    if (quietAirports.length > 0) {
+      notices.push(
+        `For recent programs at quiet airports (${quietAirports.join(', ')}), call faa_delays_list_advisories with each airport as control_element, checking today's UTC date and the previous UTC date in separate calls.`,
+      );
     }
     for (const row of airports) {
       for (const [kind, band] of [

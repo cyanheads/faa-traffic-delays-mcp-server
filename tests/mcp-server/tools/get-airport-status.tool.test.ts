@@ -75,6 +75,46 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+it('reads only the three NAS feeds for an all-active batch, without a history notice', async () => {
+  const result = await run({ airports: ['SEA'] });
+
+  expect(rowsOf(result).map(({ airportId, status }) => [airportId, status])).toEqual([
+    ['SEA', 'ground_delay_program'],
+  ]);
+  expect(harness.calls.map(({ request }) => request.url).sort()).toEqual(
+    [feedUrl('airport-events'), feedUrl('pacing-airports'), feedUrl('operations-plan')].sort(),
+  );
+  expect(noticeOf(result)).toBeUndefined();
+  expect(contentText(result)).not.toContain('faa_delays_list_advisories');
+});
+
+it('points to history once for quiet processed FAA airport IDs in a capped mixed batch', async () => {
+  const moreAirports = NASR_AIRPORTS_TSV.split('\n')
+    .map((line) => line.split('\t')[0])
+    .filter(
+      (code) =>
+        /^[A-Z0-9]{3}$/.test(code ?? '') && !['SEA', 'SNA', 'PDX', 'BOS'].includes(code ?? ''),
+    )
+    .slice(0, 22);
+  const result = await run({ airports: ['KSNA', 'SEA', 'SNA', 'PDX', ...moreAirports, 'BOS'] });
+  const notice = noticeOf(result);
+  const history = `For recent programs at quiet airports (SNA, PDX, ${moreAirports.join(', ')}), call faa_delays_list_advisories with each airport as control_element, checking today's UTC date and the previous UTC date in separate calls.`;
+
+  expect(result.structuredContent).toMatchObject({
+    cap: 25,
+    processedCount: 25,
+    omittedAirports: ['BOS'],
+  });
+  expect(notice).toContain('to process the remainder.');
+  expect(notice).toContain(history);
+  expect(notice?.split('faa_delays_list_advisories')).toHaveLength(2);
+  expect(notice).not.toContain('None of the processed airports');
+  expect(commonmarkTexts(contentText(result))).toContain(notice);
+  expect(harness.calls.map(({ request }) => request.url).sort()).toEqual(
+    [feedUrl('airport-events'), feedUrl('pacing-airports'), feedUrl('operations-plan')].sort(),
+  );
+});
+
 describe('input', () => {
   const parse = (airports: unknown) => getAirportStatus.input.safeParse({ airports });
 
@@ -1000,15 +1040,21 @@ describe('empty and partial feeds', () => {
       'no_active_events',
     ]);
     expect(rowsOf(result).every((row) => row.listedInFeed === false)).toBe(true);
-    expect(noticeOf(result)).toBe(
+    expect(noticeOf(result)).toContain(
       'None of the processed airports has an active FAA traffic management event.',
     );
+    expect(noticeOf(result)).toContain(
+      "For recent programs at quiet airports (SEA, ORD), call faa_delays_list_advisories with each airport as control_element, checking today's UTC date and the previous UTC date in separate calls.",
+    );
+    expect(commonmarkTexts(contentText(result))).toContain(noticeOf(result));
     expect(contentText(result)).not.toContain('faa_delays_get_operations_plan');
   });
 
-  it('omits that notice when at least one airport is listed', async () => {
+  it('points only the quiet airport to history when another airport is active', async () => {
     const result = await run({ airports: ['SEA', 'PDX'] });
-    expect(noticeOf(result)).toBeUndefined();
+    expect(noticeOf(result)).toBe(
+      "For recent programs at quiet airports (PDX), call faa_delays_list_advisories with each airport as control_element, checking today's UTC date and the previous UTC date in separate calls.",
+    );
   });
 
   it('serves sparse rows without inventing facts', async () => {
@@ -1312,9 +1358,10 @@ describe('planned programs', () => {
 
     const result = await run({ airports: ['MIA', 'ORD'] });
 
-    expect(noticeOf(result)).toBe(
+    expect(noticeOf(result)).toContain(
       'None of the processed airports has an active FAA traffic management event.',
     );
+    expect(noticeOf(result)).not.toContain('faa_delays_get_operations_plan');
     expect(rowsOf(result)[0]?.plannedPrograms).toHaveLength(1);
   });
 
@@ -1343,7 +1390,8 @@ describe('planned programs', () => {
         'no_active_events',
       ]);
       for (const row of rowsOf(result)) expect(row).not.toHaveProperty('plannedPrograms');
-      expect(noticeOf(result)).toBe(PLAN_OMITTED);
+      expect(noticeOf(result)).toContain(PLAN_OMITTED);
+      expect(noticeOf(result)).toContain('quiet airports (MIA)');
       expect(contentText(result)).not.toContain('**Planned programs');
     });
 
@@ -1356,9 +1404,11 @@ describe('planned programs', () => {
 
       const result = await withLadder(() => run({ airports: ['SEA'] }));
 
-      expect(noticeOf(result)).toBe(
-        `None of the processed airports has an active FAA traffic management event. ${PLAN_OMITTED}`,
+      expect(noticeOf(result)).toContain(
+        'None of the processed airports has an active FAA traffic management event.',
       );
+      expect(noticeOf(result)).toContain('quiet airports (SEA)');
+      expect(noticeOf(result)).toContain(PLAN_OMITTED);
       expect(contentText(result).split('faa_delays_get_operations_plan')).toHaveLength(2);
     });
 
