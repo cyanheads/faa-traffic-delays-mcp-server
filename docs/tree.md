@@ -1,6 +1,6 @@
 # faa-traffic-delays-mcp-server - Directory Structure
 
-Generated on: 2026-11-21 18:09:42
+Generated on: 2026-12-03 12:11:56
 
 ```text
 faa-traffic-delays-mcp-server/
@@ -27,6 +27,7 @@ faa-traffic-delays-mcp-server/
 │   ├── 0.1.x/
 │   ├── 0.2.x/
 │   ├── 0.3.x/
+│   ├── 0.4.x/
 │   └── template.md
 ├── docs/
 │   └── design.md
@@ -191,6 +192,7 @@ faa-traffic-delays-mcp-server/
 │   │   ├── advisory-index-none.page
 │   │   ├── advisory-miss.page
 │   │   ├── advisory-ops-plan-2004.page
+│   │   ├── advisory-ops-plan-2026-11-28-afp.page
 │   │   ├── advisory-ops-plan.page
 │   │   ├── advisory-route-rqd.page
 │   │   ├── airport-events.json
