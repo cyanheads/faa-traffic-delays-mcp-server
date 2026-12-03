@@ -13,9 +13,6 @@ import { getAdvisoryService } from '@/services/advisory/advisory-service.js';
 import { AdvisoryDateSchema, normalizeDate } from '../advisory-date.js';
 import { fenced, inline } from '../format-helpers.js';
 
-/** Longest advisory text returned; above every probed advisory. */
-const TEXT_CAP = 50_000;
-
 /** `"ADVZY 082"` / `"082"` → `82`; any other value passes through to the schema unchanged. */
 function stripAdvzy(value: unknown): unknown {
   if (typeof value !== 'string') return value;
@@ -95,49 +92,12 @@ export const getAdvisory = tool('faa_delays_get_advisory', {
       .describe(
         'When the advisory was signed, ISO 8601 UTC, as faa_delays_list_advisories gives its send time. Absent when the page prints no signature or it names no real minute.',
       ),
-    text: z
-      .string()
-      .optional()
-      .describe(
-        'Full advisory text (FAA-authored), cut at 50,000 characters when longer; truncated then reports the cut.',
-      ),
+    text: z.string().optional().describe('Full advisory text (FAA-authored).'),
     guidance: z
       .string()
       .optional()
       .describe('Present when found is false: where to get a valid advisory number and date.'),
   }),
-  enrichment: {
-    truncated: z
-      .boolean()
-      .optional()
-      .describe(
-        'True when the advisory text was cut at the 50,000-character ceiling; absent otherwise.',
-      ),
-    shown: z
-      .number()
-      .int()
-      .optional()
-      .describe('Characters of advisory text returned; present only when the text was cut.'),
-    cap: z
-      .number()
-      .int()
-      .optional()
-      .describe('The character ceiling applied; present only when the text was cut.'),
-    totalChars: z
-      .number()
-      .int()
-      .optional()
-      .describe(
-        'Full length of the advisory text in characters; present only when the text was cut.',
-      ),
-    notice: z
-      .string()
-      .optional()
-      .describe('Guidance on a cut advisory text; present only when the text was cut.'),
-  },
-  enrichmentTrailer: {
-    totalChars: { label: 'Total characters' },
-  },
   errors: [
     {
       reason: 'advisory_service_unavailable',
@@ -202,17 +162,6 @@ export const getAdvisory = tool('faa_delays_get_advisory', {
       };
     }
 
-    let text = page.text;
-    if (text && text.length > TEXT_CAP) {
-      ctx.enrich.truncated({
-        shown: TEXT_CAP,
-        cap: TEXT_CAP,
-        guidance: `Advisory text was cut at 50,000 of ${text.length.toLocaleString('en-US')} characters; the full advisory is at the url field.`,
-      });
-      ctx.enrich({ totalChars: text.length });
-      text = text.slice(0, TEXT_CAP);
-    }
-
     ctx.log.info('Advisory read', { advisoryNumber, date, subject: page.subject });
     return {
       found: true,
@@ -226,7 +175,7 @@ export const getAdvisory = tool('faa_delays_get_advisory', {
       ...(page.effectiveStart && { effectiveStart: page.effectiveStart }),
       ...(page.effectiveEnd && { effectiveEnd: page.effectiveEnd }),
       ...(page.sentAt && { sentAt: page.sentAt }),
-      ...(text && { text }),
+      ...(page.text && { text: page.text }),
     };
   },
 

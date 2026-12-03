@@ -1,21 +1,21 @@
 /**
  * @fileoverview Markdown rendering helpers for FAA-authored text in `format()`. Inline slots and
  * table cells collapse CR/LF/TAB runs to one space. Quotes and fenced blocks preserve line
- * boundaries. The helpers remove other control and bidi characters and encode normalized text
- * for literal rendering. Clients may still auto-link bare URLs. `structuredContent` keeps the
- * verbatim value.
+ * boundaries, and fenced blocks also keep tab stops. The helpers remove other control and bidi
+ * characters and encode normalized text for literal rendering. Clients may still auto-link bare
+ * URLs. `structuredContent` keeps the verbatim value.
  * @module mcp-server/tools/format-helpers
  */
 
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import type { AdvisoryRef } from '@/services/advisory/advisory-ref.js';
 
-/** C0 except LF, DEL, C1, and the bidi embedding, override, and isolate controls. */
-const CONTROL_EXCEPT_LF = /(?!\n)[\p{Cc}\u202a-\u202e\u2066-\u2069]/gu;
+/** C0 except LF and TAB, DEL, C1, and the bidi embedding, override, and isolate controls. */
+const CONTROL_EXCEPT_LF_TAB = /(?![\n\t])[\p{Cc}\u202a-\u202e\u2066-\u2069]/gu;
 
 /** CR/LF/TAB runs → one space, then every remaining control or bidi character removed. */
 export function normalizeInline(value: string): string {
-  return value.replace(/[\r\n\t]+/g, ' ').replace(CONTROL_EXCEPT_LF, '');
+  return value.replace(/[\r\n\t]+/g, ' ').replace(CONTROL_EXCEPT_LF_TAB, '');
 }
 
 /** Flattens text for literal rendering in a heading, label, or list item. */
@@ -57,14 +57,14 @@ export function cell(value: string | number | boolean | undefined): string {
   return inline(String(value));
 }
 
-/** Normalizes line endings and tabs, removing controls without merging original lines. */
+/** Normalizes line endings and strips controls while preserving line boundaries and tab stops. */
 function multiline(value: string): string {
-  return value.replace(/\r\n?/g, '\n').replaceAll('\t', ' ').replace(CONTROL_EXCEPT_LF, '');
+  return value.replace(/\r\n?/g, '\n').replace(CONTROL_EXCEPT_LF_TAB, '');
 }
 
 /** Encodes the whole value before quoting so its original line boundaries render as breaks. */
 export function blockquote(value: string): string {
-  return escapeMarkdownInline(multiline(value))
+  return escapeMarkdownInline(multiline(value).replaceAll('\t', ' '))
     .split('\n')
     .map((line) => (line ? `> ${line}` : '>'))
     .join('\n');

@@ -1,13 +1,14 @@
 /**
  * @fileoverview Tests for faa_delays_get_advisory: number and date normalization, the found and
- * miss outcomes (sentAt and the effective period as ISO 8601), 50,000-character truncation with its optional enrichment, declared service
- * errors, and format() fidelity and fencing.
+ * miss outcomes (sentAt and the effective period as ISO 8601), full advisory text,
+ * declared service errors, and format() fidelity and fencing.
  * @module tests/mcp-server/tools/get-advisory.tool.test
  */
 
 import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, rateLimited } from '@cyanheads/mcp-ts-core/errors';
 import { createFetchMock, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import MarkdownIt from 'markdown-it';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getAdvisory } from '@/mcp-server/tools/definitions/get-advisory.tool.js';
 import { getAdvisoryService } from '@/services/advisory/advisory-service.js';
@@ -389,38 +390,27 @@ describe('miss', () => {
   });
 });
 
-describe('truncation', () => {
-  it('returns text at exactly 50,000 characters untouched, with no truncation fields', async () => {
-    services.dispose();
-    setup({ [GDP_URL]: () => htmlResponse(advisoryPage('x'.repeat(50_000))) });
+describe('long advisory text', () => {
+  it.each([50_000, 60_000])(
+    'returns all %i characters on both response surfaces',
+    async (length) => {
+      const ending = 'END OF ADVISORY';
+      const body = `${'X'.repeat(length - ending.length)}${ending}`;
+      services.dispose();
+      setup({ [GDP_URL]: () => htmlResponse(advisoryPage(body)) });
 
-    const data = structured(await run({ advisory_number: 3, date: '2026-09-30' }));
+      const result = await run({ advisory_number: 3, date: '2026-09-30' });
+      const data = structured(result);
 
-    expect((data.text as string).length).toBe(50_000);
-    for (const key of ['truncated', 'shown', 'cap', 'totalChars', 'notice']) {
-      expect(data).not.toHaveProperty(key);
-    }
-  });
-
-  it('cuts longer text at 50,000 and reports the cut', async () => {
-    services.dispose();
-    setup({ [GDP_URL]: () => htmlResponse(advisoryPage('y'.repeat(60_000))) });
-
-    const result = await run({ advisory_number: 3, date: '2026-09-30' });
-    const data = structured(result);
-
-    expect((data.text as string).length).toBe(50_000);
-    expect(data).toMatchObject({
-      cap: 50_000,
-      shown: 50_000,
-      totalChars: 60_000,
-      truncated: true,
-    });
-    expect(data.notice).toBe(
-      'Advisory text was cut at 50,000 of 60,000 characters; the full advisory is at the url field.',
-    );
-    expect(contentText(result)).toContain('**Total characters:** 60000');
-  });
+      expect(data.text).toHaveLength(length);
+      expect(data.text).toBe(body);
+      for (const key of ['truncated', 'shown', 'cap', 'totalChars', 'notice']) {
+        expect(data).not.toHaveProperty(key);
+      }
+      const rendered = new MarkdownIt('commonmark').parse(contentText(result), {});
+      expect(rendered.at(-1)).toMatchObject({ type: 'fence', content: `${body}\n` });
+    },
+  );
 });
 
 describe('declared service errors', () => {
@@ -522,12 +512,14 @@ describe('declared service errors', () => {
 });
 
 describe('format', () => {
-  it('strips multiline controls only in fenced content, retaining structured advisory text', async () => {
+  it('preserves FAA tab stops on both surfaces and removes bidi controls only in the fence', async () => {
+    const line = 'BACKUP:\t\t11/30/26\t0226Z-0709Z';
     services.dispose();
-    setup({ [GDP_URL]: () => htmlResponse(advisoryPage('A\tB\u202e\nC\u2066')) });
+    setup({ [GDP_URL]: () => htmlResponse(advisoryPage(`${line}\u202e\nC\u2066`)) });
     const result = await run({ advisory_number: 3, date: '2026-09-30' });
-    expect(structured(result).text).toContain('A\tB\u202e\nC\u2066');
-    expect(contentText(result)).toContain('```text\nA B\nC\n```');
+    expect(structured(result).text).toBe(`${line}\u202e\nC\u2066`);
+    const rendered = new MarkdownIt('commonmark').parse(contentText(result), {});
+    expect(rendered.at(-1)).toMatchObject({ type: 'fence', content: `${line}\nC\n` });
   });
   it('carries the same data as structuredContent', async () => {
     const result = await run({ advisory_number: 3, date: '2026-09-30' });

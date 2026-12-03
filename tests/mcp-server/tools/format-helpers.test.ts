@@ -6,7 +6,7 @@
 import MarkdownIt from 'markdown-it';
 import { describe, expect, it } from 'vitest';
 import { blockquote, cell, fenced, inline, span } from '@/mcp-server/tools/format-helpers.js';
-import { measureThreadCpuMicros } from '../../helpers/measure-thread-cpu.js';
+import { fastestCpuMicros } from '../../helpers/measure-thread-cpu.js';
 
 const commonmark = new MarkdownIt('commonmark');
 
@@ -54,33 +54,31 @@ describe('multiline FAA text', () => {
   it.each([blockquote, fenced])(
     'bounds worst-case rendering CPU across a 64-fold input span',
     (render) => {
-      const sizes = [5_000, 20_000, 80_000, 320_000];
-      const fastest = sizes.map(() => Infinity);
-      for (let round = 0; round < 7; round++) {
-        for (const [index, size] of sizes.entries()) {
-          const input = `${'\\'.repeat(size)}[x]\t\u202e\n${'`'.repeat(size)}`;
-          fastest[index] = Math.min(
-            fastest[index] as number,
-            measureThreadCpuMicros(() => render(input), 1),
-          );
-        }
+      const inputOfSize = (size: number) => `${'\\'.repeat(size)}[x]\t\u202e\n${'`'.repeat(size)}`;
+      const baselineSize = 5_000;
+      const baselineInput = inputOfSize(baselineSize);
+      const baseline = fastestCpuMicros(() => render(baselineInput), 1, 7);
+      for (const size of [20_000, 80_000, 320_000]) {
+        const input = inputOfSize(size);
+        const limit = baseline * 4 * (size / baselineSize);
+        expect(fastestCpuMicros(() => render(input), 1, 7, limit)).toBeLessThan(limit);
       }
-      expect((fastest[3] as number) / (fastest[0] as number)).toBeLessThan(256);
     },
   );
   it('escapes links and HTML after backslash runs on every quoted line', () => {
     const value = 'USE <FIX> [route](u)\n![x](u)\n\\[x]';
     expect(readQuote(value)).toBe(value);
   });
-  it.each([blockquote, fenced])(
-    'normalizes tabs and removes controls without merging lines',
-    (render) => {
-      const text = render('A\tB\u0000\u0085\u202e\r\nC\u2066\rD\nE');
-      expect(text).toContain('A B');
-      expect(text).not.toMatch(/[\u0000\u0085\u202e\u2066\t\r]/);
-      expect(text.split('\n').filter((line) => /[CDE]/.test(line))).toHaveLength(3);
-    },
-  );
+  it('reads back normalized blockquote lines and one space for each tab', () => {
+    expect(readQuote('A\t\tB\u0000\u0085\u202e\r\nC\u2066\rD\nE')).toBe('A  B\nC\nD\nE');
+  });
+  it('preserves tabs inside fences while normalizing line endings and removing controls', () => {
+    const text = fenced('A\t\tB\u0000\u0085\u202e\r\nC\u2066\rD\nE');
+    expect(commonmark.parse(text, {})[0]).toMatchObject({
+      type: 'fence',
+      content: 'A\t\tB\nC\nD\nE\n',
+    });
+  });
   it('uses a fence longer than the longest run in the text', () => {
     expect(fenced('a```b')).toBe('````text\na```b\n````');
   });
@@ -134,31 +132,17 @@ describe('inline', () => {
   });
 
   /**
-   * Times `inline` on a backslash run of 5k, 20k, and 80k characters and keeps each size's fastest
-   * per-call time over every round, so a pause that lands in one round never counts. Each timed
-   * batch starts with 80k characters (16 calls at 5k, 4 at 20k, 1 at 80k), and the size order
-   * alternates each round. Linear work grows 16× from 5k to 80k and quadratic work 256×, so the
-   * 64× bound sits between them.
+   * Each batch processes 80k characters. At 16 times the baseline size the CPU budget is
+   * 64 times the baseline, between linear and quadratic growth, and capped at 100 ms per call.
    */
   it('grows linearly with the length of a backslash run', () => {
-    const SIZES = [5_000, 20_000, 80_000] as const;
-    const ROUNDS = 21;
-    /** Slowest acceptable fastest-call time at 80k characters. */
-    const MAX_80K_MS = 100;
-    const inputs = SIZES.map((size) => `${'\\'.repeat(size)}x`);
-    const fastest = SIZES.map(() => Number.POSITIVE_INFINITY);
-    for (let round = 0; round < ROUNDS; round++) {
-      for (const i of round % 2 === 0 ? [0, 1, 2] : [2, 1, 0]) {
-        const input = inputs[i] as string;
-        const calls = 80_000 / (SIZES[i] as number);
-        const elapsedMs = measureThreadCpuMicros(() => inline(input), calls) / 1_000;
-        fastest[i] = Math.min(fastest[i] as number, elapsedMs);
-      }
+    const baselineInput = `${'\\'.repeat(5_000)}x`;
+    const baseline = fastestCpuMicros(() => inline(baselineInput), 16, 21);
+    for (const size of [20_000, 80_000]) {
+      const input = `${'\\'.repeat(size)}x`;
+      const limit = Math.min(100_000, baseline * 4 * (size / 5_000));
+      expect(fastestCpuMicros(() => inline(input), 80_000 / size, 21, limit)).toBeLessThan(limit);
     }
-    const [t5k, , t80k] = fastest as [number, number, number];
-
-    expect(t80k / t5k, `${t5k.toFixed(3)} ms at 5k, ${t80k.toFixed(3)} ms at 80k`).toBeLessThan(64);
-    expect(t80k).toBeLessThan(MAX_80K_MS);
   });
 });
 
