@@ -271,10 +271,17 @@ describe('plan', () => {
     const data = structured(await run());
 
     expect(data.announcements).toEqual([]);
-    expect(data.notice).toBeUndefined();
+    expect(data.notice).not.toContain('ATCSCC announcements');
   });
 
   it('is quiet when the plan is complete', async () => {
+    services.dispose();
+    setup({ 'operations-plan': historicalPlan }, () =>
+      htmlResponse(
+        '<PRE>AIRSPACE FLOW PROGRAM(S) PLANNED:\nNONE\n040025-041000\n26/11/04 00:25 DCCOPS</PRE>',
+      ),
+    );
+
     expect(structured(await run()).notice).toBeUndefined();
   });
 
@@ -295,9 +302,11 @@ describe('plan', () => {
     expect(result.isError).toBeFalsy();
     expect(data.terminalPlanned).toEqual([]);
     expect(data.enRoutePlanned).toEqual([]);
-    expect(data.notice).toBe(
-      'The operations plan lists no planned programs. faa_delays_list_active_events shows what is active now.',
+    expect(data.notice).toContain(
+      'The NAS Status feed lists no terminal or en-route planned programs.',
     );
+    expect(data.notice).toContain('no readable planned Airspace Flow Program section.');
+    expect(data.notice).not.toContain('The operations plan lists no planned programs');
     expect(contentText(result)).toContain('## Terminal planned (0)');
     expect(contentText(result)).toContain('None listed.');
   });
@@ -315,7 +324,10 @@ describe('plan', () => {
 
     expect(structured(result).advisory).toBeUndefined();
     expect(structured(result)).not.toHaveProperty('sentAt');
-    expect(structured(result).notice).toBe('The feed carried no advisory link for this plan.');
+    expect(structured(result)).not.toHaveProperty('airspaceFlowProgramsPlanned');
+    expect(structured(result).notice).toBe(
+      'The feed carried no advisory link for this plan, so planned Airspace Flow Programs are unavailable.',
+    );
     expect(contentText(result)).toContain('**Plan advisory:** none linked');
     expect(
       harness.calls.every(({ request }) => new URL(request.url).host === 'nasstatus.faa.gov'),
@@ -342,7 +354,7 @@ describe('plan', () => {
     services.dispose();
     setup({ 'miscellaneous-info': [{ event: 'A' }, { junk: true }] });
 
-    expect(structured(await run()).notice).toBe(
+    expect(structured(await run()).notice).toContain(
       '1 FAA feed row could not be read and was skipped.',
     );
   });
@@ -376,6 +388,14 @@ describe('plan', () => {
 });
 
 describe('plan advisory send time', () => {
+  it('returns a readable signature for an archived plan layout with no AFP heading', async () => {
+    const result = await run();
+
+    expect(readFixture('advisory-ops-plan.page')).not.toContain('AIRSPACE FLOW PROGRAM');
+    expect(structured(result).sentAt).toBe('2026-09-29T23:53:00Z');
+    expect(contentText(result)).toContain('sent 2026-09-29T23:53:00Z');
+  });
+
   it('returns the signature on both surfaces and reuses the full advisory cache', async () => {
     services.dispose();
     const harness = setup({ 'operations-plan': historicalPlan });
@@ -417,10 +437,12 @@ describe('plan advisory send time', () => {
 
     expect(result.isError).toBeFalsy();
     expect(data).not.toHaveProperty('sentAt');
+    expect(data).not.toHaveProperty('airspaceFlowProgramsPlanned');
     expect(data.advisory).toEqual({ number: 3, date: '2026-11-04', url: historicalAdvisory });
     expect(data.terminalPlanned).toEqual([historicalItem]);
     expect(data.announcements).toEqual([{ text: 'NEXT PLANNING WEBINAR 1115Z' }]);
-    expect(data.notice).toContain('Plan send time is unavailable');
+    expect(data.notice).toContain('Plan send time');
+    expect(data.notice).toMatch(/planned Airspace Flow Program(?:s| section)/);
     expect(data.notice).toContain('ADVZY 3 (2026-11-04)');
     expect(data.notice).toContain(notice);
     expect(contentText(result)).toContain(notice);
@@ -484,6 +506,96 @@ describe('plan advisory send time', () => {
   });
 });
 
+describe('planned Airspace Flow Programs', () => {
+  const publishedLines = [
+    'AFTER 1100\t-FCAJXX/FCAMAX AFPS POSSIBLE',
+    'AFTER 1600\t-FCAPVX AFP POSSIBLE',
+    'AFTER 1800\t-FCAMMSD AFP EXPECTED',
+    'AFTER 1800\t-FCAMMSL AFP EXPECTED',
+  ];
+  const archiveUrl = advisoryUrl(1, '11282026');
+  const advisoryWith = (text: string) => () => htmlResponse(`<PRE>${text}</PRE>`);
+  const plannedTitle = 'AIRSPACE FLOW PROGRAM(S) PLANNED:';
+
+  it('keeps the archived lines in order with tabs, dashes, and one shared advisory read', async () => {
+    services.dispose();
+    const fixture = readFixture('advisory-ops-plan-2026-11-28-afp.page');
+    const harness = createFetchMock([
+      ...feedRoutes({
+        'operations-plan': { link: archiveUrl, terminalPlanned: [], enRoutePlanned: [] },
+      }),
+      { match: archiveUrl, respond: () => htmlResponse(fixture) },
+    ]);
+    services = installServices({ fetch: harness.fetch, now: createClock().now });
+    const result = await run();
+
+    expect(result.structuredContent).toMatchObject({
+      airspaceFlowProgramsPlanned: publishedLines,
+      sentAt: '2026-11-28T00:31:00Z',
+      terminalPlanned: [],
+      enRoutePlanned: [],
+      announcements: [{ text: 'NEXT PLANNING WEBINAR 1115Z' }],
+    });
+    const tokens = commonmark.parse(contentText(result), {});
+    expect(tokens.find((token) => token.type === 'fence')?.content).toBe(
+      `${publishedLines.join('\n')}\n`,
+    );
+    expect(contentText(result)).not.toContain('no planned programs');
+    await runToolContract(getAdvisory, { advisory_number: 1, date: '2026-11-28' });
+    expect(callsTo(harness, archiveUrl)).toBe(1);
+  });
+
+  it.each([
+    ['a neighboring heading with no blank separator', 'PLANNED LAUNCH/REENTRY:\nPRIMARY: 1200Z'],
+    ['the advisory footer', '040025-041000\n26/11/04 00:25 DCCOPS'],
+    ['the signature alone', '26/11/04 00:25 DCCOPS'],
+  ])('stops at %s and recognizes a plural heading', async (_label, following) => {
+    services.dispose();
+    setup(
+      { 'operations-plan': historicalPlan },
+      advisoryWith(`  airspace flow programs planned : \r\n${publishedLines[0]}\r\n${following}`),
+    );
+
+    const result = await run();
+    expect(result.structuredContent).toMatchObject({
+      airspaceFlowProgramsPlanned: [publishedLines[0]],
+    });
+  });
+
+  it('reports an explicit NONE even without a signature', async () => {
+    services.dispose();
+    setup({ 'operations-plan': historicalPlan }, advisoryWith(`${plannedTitle}\r\n NONE \r\n`));
+
+    const result = await run();
+    expect(result.structuredContent).toMatchObject({ airspaceFlowProgramsPlanned: [] });
+    expect(result.structuredContent).not.toHaveProperty('sentAt');
+    expect(contentText(result)).toContain('## Airspace flow programs planned (0)');
+    expect(contentText(result)).toContain('None.');
+  });
+
+  it.each([
+    ['an absent section', 'AIRSPACE FLOW PROGRAM(S) ACTIVE:\nNONE'],
+    ['an empty section', `${plannedTitle}\n\nPLANNED LAUNCH/REENTRY:\nNONE`],
+    ['an ambiguous NONE', `${plannedTitle}\nNONE\n${publishedLines[0]}`],
+    ['a long malformed heading', `AIRSPACE FLOW PROGRAM(S) PLANNED${' '.repeat(160_000)}X\nNONE`],
+  ])('discloses unavailable AFPs with %s and keeps the plan signature', async (_label, section) => {
+    services.dispose();
+    setup(
+      { 'operations-plan': historicalPlan },
+      advisoryWith(`${section}\n040025-041000\n26/11/04 00:25 DCCOPS`),
+    );
+
+    const result = await run();
+    expect(result.structuredContent).not.toHaveProperty('airspaceFlowProgramsPlanned');
+    expect(result.structuredContent).toMatchObject({
+      sentAt: '2026-11-04T00:25:00Z',
+      terminalPlanned: [historicalItem],
+    });
+    expect(structured(result).notice).toContain('planned Airspace Flow Program section');
+    expect(contentText(result)).toContain('planned Airspace Flow Program section');
+  });
+});
+
 describe('announcements degrade path', () => {
   beforeEach(() => {
     vi.useFakeTimers();
@@ -503,7 +615,7 @@ describe('announcements degrade path', () => {
     expect(data).not.toHaveProperty('announcements');
     expect(data.sentAt).toBe('2026-09-29T23:53:00Z');
     expect(data.terminalPlanned).toHaveLength(3);
-    expect(data.notice).toBe(
+    expect(data.notice).toContain(
       'ATCSCC announcements are omitted because that FAA list could not be read.',
     );
     expect(contentText(result)).toContain('Not available: that FAA list could not be read.');
