@@ -20,7 +20,17 @@ import {
 } from '@/services/nas-status/feed-parsers.js';
 import type { AirportEvents } from '@/services/nas-status/types.js';
 import { feedFixture } from '../../helpers/faa-fakes.js';
-import { measureThreadCpuMicros } from '../../helpers/measure-thread-cpu.js';
+import { fastestCpuMicros } from '../../helpers/measure-thread-cpu.js';
+
+/** Measures every size against its absolute limit and the 64-fold span against its growth limit. */
+function expectLinearParsing(prepare: (size: number) => () => unknown): void {
+  const baseline = fastestCpuMicros(prepare(5_000), 64, 5);
+  expect(baseline).toBeLessThan(5_000 * 0.5);
+  for (const size of [10_000, 20_000, 40_000, 80_000, 160_000, 320_000]) {
+    const limit = size === 320_000 ? Math.min(size * 0.5, baseline * 256) : size * 0.5;
+    expect(fastestCpuMicros(prepare(size), 320_000 / size, 5, limit)).toBeLessThan(limit);
+  }
+}
 
 /** Records reporter calls. */
 function recorder() {
@@ -365,22 +375,10 @@ describe('parseAirportEvents', () => {
       ['breaks throughout', (n: number) => '  \r\n'.repeat(n / 4)],
     ])('reads the schedule of %s in linear CPU time across a 64-fold span', (_label, build) => {
       const { report } = recorder();
-      const sizes = [5_000, 10_000, 20_000, 40_000, 80_000, 160_000, 320_000];
-      const perCallMicros: number[] = [];
-      for (const size of sizes) {
+      expectLinearParsing((size) => {
         const body = [{ airportClosure: { ...PVD, text: build(size) }, airportId: 'PVD' }];
-        const batch = 320_000 / size;
-        let fastest = Infinity;
-        for (let round = 0; round < 5; round++) {
-          fastest = Math.min(
-            fastest,
-            measureThreadCpuMicros(() => parseAirportEvents(body, report), batch),
-          );
-        }
-        expect(fastest).toBeLessThan(size * 0.5);
-        perCallMicros.push(fastest);
-      }
-      expect((perCallMicros.at(-1) as number) / (perCallMicros[0] as number)).toBeLessThan(256);
+        return () => parseAirportEvents(body, report);
+      });
     });
   });
 
@@ -1274,22 +1272,10 @@ describe('parseTerminalPlannedEvent', () => {
     ['one long line ending in a break', (n: number) => `${'§1 x'.repeat(n / 4)}\ny`],
     ['breaks throughout', (n: number) => '  \r\n'.repeat(n / 4)],
   ])('parses %s in linear CPU time across a 64-fold span', (_label, build) => {
-    const sizes = [5_000, 10_000, 20_000, 40_000, 80_000, 160_000, 320_000];
-    const perCallMicros: number[] = [];
-    for (const size of sizes) {
+    expectLinearParsing((size) => {
       const event = build(size);
-      const batch = 320_000 / size;
-      let fastest = Infinity;
-      for (let round = 0; round < 5; round++) {
-        fastest = Math.min(
-          fastest,
-          measureThreadCpuMicros(() => parseTerminalPlannedEvent(event, undefined), batch),
-        );
-      }
-      expect(fastest).toBeLessThan(size * 0.5);
-      perCallMicros.push(fastest);
-    }
-    expect((perCallMicros.at(-1) as number) / (perCallMicros[0] as number)).toBeLessThan(256);
+      return () => parseTerminalPlannedEvent(event, undefined);
+    });
   });
 });
 

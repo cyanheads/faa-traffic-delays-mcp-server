@@ -21,3 +21,17 @@ export function measureThreadCpuMicros(run: () => unknown, initialCalls: number)
   }
   throw new Error('Thread CPU timer did not reach its sampling window within the batch limit.');
 }
+
+/** Stops once a sample proves the minimum is below the requested CPU limit. */
+export function fastestCpuMicros(
+  run: () => unknown,
+  calls: number,
+  rounds: number,
+  limit = 0,
+): number {
+  let fastest = Infinity;
+  for (let round = 0; round < rounds && fastest >= limit; round++) {
+    fastest = Math.min(fastest, measureThreadCpuMicros(run, calls));
+  }
+  return fastest;
+}

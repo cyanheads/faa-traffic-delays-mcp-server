@@ -42,7 +42,7 @@ function declarationOf(moduleText: string): string {
     writeFileSync(path.join(dir, 'module.ts'), moduleText);
     const result = spawnSync(
       TSC,
-      ['--declaration', '--emitDeclarationOnly', '--outDir', 'out', 'module.ts'],
+      ['--lib', 'es5', '--declaration', '--emitDeclarationOnly', '--outDir', 'out', 'module.ts'],
       { cwd: dir, encoding: 'utf8' },
     );
     expect(result.status, `${result.stdout}${result.stderr}`).toBe(0);
