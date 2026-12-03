@@ -3,10 +3,10 @@
  * advisory page by number and UTC date, or the index of the advisories issued on a UTC date,
  * through the paced, retried fetch boundary. An advisory page yields its title, text block,
  * effective period (as printed, and as ISO 8601 start and end), and signature time; an index page
- * yields one row per advisory. Issued advisories, and misses and indexes for a UTC date over for an
- * hour, are cached for 6 h (none can change); other misses and indexes for 60 s. At most 200 pages
- * and 50 indexes are cached, each as a copy of its parsed values that shares no memory with the page
- * it was read from.
+ * yields one row per advisory. Issued advisories and nonempty indexes for a UTC date over for an
+ * hour are cached for 6 h. Misses, empty indexes, and open dates' indexes are cached for 60 s. At
+ * most 200 pages and 50 indexes are cached, each as a copy of its parsed values that shares no
+ * memory with the page it was read from.
  * @module services/advisory/advisory-service
  */
 
@@ -26,10 +26,10 @@ import {
   parseAdvisoryLink,
 } from './advisory-ref.js';
 
-/** Lifetime of what can no longer change: an issued advisory, or anything for a settled date. */
+/** Lifetime of an issued advisory or a nonempty index for a settled date. */
 const FINAL_TTL_MS = 6 * 60 * 60 * 1000;
-/** Lifetime of what can still change: a miss or an index for a date still open. */
-const OPEN_TTL_MS = 60_000;
+/** Lifetime of a miss, empty index, or index for a date still open. */
+const SHORT_TTL_MS = 60_000;
 const MAX_CACHED_PAGES = 200;
 const MAX_CACHED_INDEXES = 50;
 /** How long after a UTC day ends before that date takes no new advisory, allowing for late entry. */
@@ -439,7 +439,7 @@ export class AdvisoryService implements Disposable {
           parse: (html) => parseAdvisoryPage(html, url, date),
           url,
         });
-        const ttlMs = page.found || this.isSettled(date) ? FINAL_TTL_MS : OPEN_TTL_MS;
+        const ttlMs = page.found ? FINAL_TTL_MS : SHORT_TTL_MS;
         return { ttlMs, value: structuredClone(page) };
       },
       ctx.signal,
@@ -467,7 +467,7 @@ export class AdvisoryService implements Disposable {
           parse: (html) => parseAdvisoryIndex(html, url),
           url,
         });
-        const ttlMs = this.isSettled(date) ? FINAL_TTL_MS : OPEN_TTL_MS;
+        const ttlMs = index.rows.length > 0 && this.isSettled(date) ? FINAL_TTL_MS : SHORT_TTL_MS;
         return { ttlMs, value: structuredClone(index) };
       },
       ctx.signal,

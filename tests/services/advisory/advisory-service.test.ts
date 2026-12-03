@@ -19,6 +19,7 @@ import {
   parseAdvisoryPage,
 } from '@/services/advisory/advisory-service.js';
 import { advisoryUrl, createClock, htmlResponse, readFixture } from '../../helpers/faa-fakes.js';
+import { measureThreadCpuMicros } from '../../helpers/measure-thread-cpu.js';
 
 const URL_UNDER_TEST = 'https://www.fly.faa.gov/adv/adv_otherdis?advn=3&adv_date=09302026';
 /** The UTC date `URL_UNDER_TEST` names, which anchors a page's effective period and signature. */
@@ -555,11 +556,7 @@ describe('parseAdvisoryPage', () => {
   describe('time on hostile markup', () => {
     const TITLE = 'ATCSCC ADVZY 003 SEA/ZSE 09/30/2026 GDP';
 
-    function elapsedMs(run: () => void): number {
-      const started = performance.now();
-      run();
-      return performance.now() - started;
-    }
+    const cpuMs = (run: () => void) => measureThreadCpuMicros(run, 1) / 1_000;
 
     it.each([
       ['label cells with no value cell', page(TITLE, 'TEXT', 'EFFECTIVE TIME:'.repeat(20_000))],
@@ -578,7 +575,7 @@ describe('parseAdvisoryPage', () => {
       ['header cells with no closing tag', `${'<TH class=header>'.repeat(20_000)}<PRE>T</PRE>`],
     ])('reads a page of %s in linear time', (_label, html) => {
       expect(
-        elapsedMs(() =>
+        cpuMs(() =>
           expect(parseAdvisoryPage(html, URL_UNDER_TEST, ADVISORY_DATE).found).toBe(true),
         ),
       ).toBeLessThan(250);
@@ -589,7 +586,7 @@ describe('parseAdvisoryPage', () => {
       ['PRE blocks with no closing tag', '<PRE>'.repeat(30_000)],
     ])('rejects a page of %s in linear time', (_label, html) => {
       expect(
-        elapsedMs(() =>
+        cpuMs(() =>
           expect(() => parseAdvisoryPage(html, URL_UNDER_TEST, ADVISORY_DATE)).toThrow(
             /neither an advisory/,
           ),
@@ -1227,42 +1224,26 @@ describe('AdvisoryService', () => {
     expect(harness.calls).toHaveLength(2);
   });
 
-  it('caches a miss for 6 h once its UTC date has been over for an hour', async () => {
-    const past = advisoryUrl(3, '09282026');
-    const { clock, harness } = makeService({
-      [past]: () => htmlResponse(readFixture('advisory-miss.page')),
-    });
-    const ctx = createMockContext();
+  it('refreshes a settled advisory miss to a positive result after 60 s', async () => {
+    let fixture = 'advisory-miss.page';
+    const { clock, harness } = makeService(
+      { [URL_UNDER_TEST]: () => htmlResponse(readFixture(fixture)) },
+      '2026-10-01T01:01:00Z',
+    );
+    const get = () => service.getAdvisory(3, '2026-09-30', createMockContext());
 
-    await expect(service.getAdvisory(3, '2026-09-28', ctx)).resolves.toEqual({ found: false });
-    clock.advance(6 * 60 * 60_000 - 1);
-    await service.getAdvisory(3, '2026-09-28', ctx);
+    await expect(get()).resolves.toEqual({ found: false });
+    fixture = 'advisory-gdp.page';
+    clock.advance(59_999);
+    await expect(get()).resolves.toEqual({ found: false });
     expect(harness.calls).toHaveLength(1);
 
     clock.advance(1);
-    await service.getAdvisory(3, '2026-09-28', ctx);
-    expect(harness.calls).toHaveLength(2);
-  });
-
-  it('keeps the 60 s miss cache until the UTC date has been over for an hour', async () => {
-    const { clock, harness } = makeService({
-      [URL_UNDER_TEST]: () => htmlResponse(readFixture('advisory-miss.page')),
+    await expect(get()).resolves.toMatchObject({
+      found: true,
+      subject: 'CDM GROUND DELAY PROGRAM',
     });
-    const ctx = createMockContext();
-    // 2026-10-01T00:30Z: the 2026-09-30 UTC day ended 30 minutes ago.
-    clock.advance(22.5 * 60 * 60_000);
-
-    await service.getAdvisory(3, '2026-09-30', ctx);
-    clock.advance(60_000);
-    await service.getAdvisory(3, '2026-09-30', ctx);
     expect(harness.calls).toHaveLength(2);
-
-    // 01:01Z: over an hour since the day ended, so this miss is kept for 6 h.
-    clock.advance(30 * 60_000);
-    await service.getAdvisory(3, '2026-09-30', ctx);
-    clock.advance(60 * 60_000);
-    await service.getAdvisory(3, '2026-09-30', ctx);
-    expect(harness.calls).toHaveLength(3);
   });
 
   it('keys the cache by date and number', async () => {
@@ -1568,6 +1549,25 @@ describe('AdvisoryService', () => {
       clock.advance(1);
       await service.listAdvisories('2026-10-01', undefined, ctx);
       expect(harness.calls).toHaveLength(3);
+    });
+
+    it('refreshes a settled empty index to a positive result after 60 s', async () => {
+      let fixture = 'advisory-index-none.page';
+      const { clock, harness } = makeService(
+        { [INDEX_URL]: () => htmlResponse(readFixture(fixture)) },
+        '2026-10-02T01:01:00Z',
+      );
+      const list = () => service.listAdvisories('2026-10-01', undefined, createMockContext());
+
+      await expect(list()).resolves.toEqual({ rows: [], skippedRows: 0 });
+      fixture = 'advisory-index-2026-10-01.page';
+      clock.advance(59_999);
+      await expect(list()).resolves.toEqual({ rows: [], skippedRows: 0 });
+      expect(harness.calls).toHaveLength(1);
+
+      clock.advance(1);
+      expect((await list()).rows).toHaveLength(154);
+      expect(harness.calls).toHaveLength(2);
     });
 
     it('keeps one shared read for the other caller when the first caller cancels', async () => {

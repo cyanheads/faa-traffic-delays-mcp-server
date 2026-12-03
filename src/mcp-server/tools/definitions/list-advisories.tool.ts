@@ -2,8 +2,8 @@
  * @fileoverview faa_delays_list_advisories — the ATCSCC advisories issued on one UTC date, newest
  * first, from the advisories database's per-date index: number, control element, subject, further
  * title lines, and send time per row. Categories narrow the index the FAA returns; a control
- * element filters it here, and limit and offset page the result. Each row's number and date open
- * the full text with faa_delays_get_advisory.
+ * element or a text query filters it here, and limit and offset page the result. Each row's
+ * number and date open the full text with faa_delays_get_advisory.
  * @module mcp-server/tools/definitions/list-advisories
  */
 
@@ -129,7 +129,7 @@ const AdvisoryRowSchema = z
 export const listAdvisories = tool('faa_delays_list_advisories', {
   title: 'List ATCSCC Advisories',
   description:
-    "List the ATCSCC advisories issued on one UTC date, newest first, from the FAA advisories database's per-date index: ground stops and delay programs as issued, proposed, revised, and canceled, required reroutes, flow constrained areas, operations plans, and CDM compression advisories, including those no longer active and those on past dates, which the NAS Status feed does not carry. Each row gives the advisory number, control element, subject, any further title lines (a reroute's name, constrained area, and valid period), and send time; its number and date open the full text with faa_delays_get_advisory. Narrow by categories, control_element (an airport, its ICAO code, an ARTCC, or DCC for national advisories), or query (literal case-insensitive subject/details text, such as an FCA name); filters combine before limit and offset paging.",
+    "List the ATCSCC advisories issued on one UTC date, newest first, from the FAA advisories database's per-date index: ground stops and delay programs as issued, proposed, revised, and canceled, required reroutes, flow constrained areas, operations plans, and CDM compression advisories, including those no longer active and those on past dates, which the NAS Status feed does not carry. Each row gives the advisory number, control element, subject, any further title lines (a reroute's name, constrained area, and valid period), and send time; its number and date open the full text with faa_delays_get_advisory. Narrow by categories, control_element (an airport, its ICAO code, an ARTCC, or DCC for national advisories), or query (literal case-insensitive text in the control element, subject, or details, such as an AFP or FCA name); filters combine before limit and offset paging.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     date: z
@@ -158,7 +158,7 @@ export const listAdvisories = tool('faa_delays_list_advisories', {
         z.string().optional(),
       )
       .describe(
-        'Literal case-insensitive substring of subject or any details line, such as FCA005; combined with categories and control_element before paging. Omit to match every title.',
+        'Literal case-insensitive substring of the control element, subject, or any details line, such as FCAP93 or FCA005; combined with categories and control_element before paging. Omit to disable text filtering.',
       ),
     limit: z
       .number()
@@ -192,7 +192,9 @@ export const listAdvisories = tool('faa_delays_list_advisories', {
     appliedQuery: z
       .string()
       .optional()
-      .describe('Trimmed text query matched against subjects and details; absent when unset.'),
+      .describe(
+        'Trimmed text query matched against control elements, subjects, and details; absent when unset.',
+      ),
     totalCount: z
       .number()
       .int()
@@ -306,6 +308,7 @@ export const listAdvisories = tool('faa_delays_list_advisories', {
       (row) =>
         (!element || hasControlElement(row.controlElement, element)) &&
         (!query ||
+          row.controlElement?.toLowerCase().includes(query) ||
           row.subject?.toLowerCase().includes(query) ||
           row.details?.some((line) => line.toLowerCase().includes(query))),
     );

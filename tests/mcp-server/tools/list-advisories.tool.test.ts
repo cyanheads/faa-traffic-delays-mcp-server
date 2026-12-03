@@ -107,6 +107,40 @@ const descending = (from: number, to: number) =>
 const fetchedUrls = () => harness.calls.map((call) => call.request.url);
 
 describe('input', () => {
+  it('finds the November 30 AFP advisory by a mixed-case control element substring', async () => {
+    const date = '2026-11-30';
+    const page =
+      '<table><tr><th class="caption" colspan="5">ATCSCC ADVISORIES FOR 2026-11-30</th></tr><tr><td><a href="/adv/adv_otherdis?adv_date=11302026&advn=16">016</a></td><td>FCAP93</td><td>11/30/26</td><td>CDM AIRSPACE FLOW PROGRAM CNX</td><td>11/30/26 02:24</td></tr></table>';
+    services.dispose();
+    setup({ [allUrl(date)]: () => htmlResponse(page) });
+
+    const exact = await run({ date, control_element: 'FCAP93' });
+    expect(numbers(exact)).toEqual([16]);
+    expect(numbers(await run({ date, control_element: 'cAp93' }))).toEqual([]);
+
+    const found = await run({ date, query: 'cAp93' });
+    expect(structured(found)).toMatchObject({
+      appliedQuery: 'cAp93',
+      totalCount: 1,
+      advisories: [
+        {
+          number: 16,
+          date,
+          controlElement: 'FCAP93',
+          subject: 'CDM AIRSPACE FLOW PROGRAM CNX',
+          sentAt: '2026-11-30T02:24:00Z',
+        },
+      ],
+    });
+    expect(contentText(found)).toContain('ADVZY 16** · FCAP93 · CDM AIRSPACE FLOW PROGRAM CNX');
+    expect(contentText(found)).toContain('**Query:** cAp93');
+
+    const empty = await run({ date, query: 'FCAXDNE' });
+    expect(structured(empty)).toMatchObject({ advisories: [], totalCount: 0 });
+    expect(contentText(empty)).toContain('No advisories on this page.');
+    expect(fetchedUrls()).toEqual([allUrl(date)]);
+  });
+
   it('finds the October 13 FCA005 advisory in details without fetching full text', async () => {
     const result = await run({ date: '2026-10-13', query: 'fca005' });
     expect(numbers(result)).toEqual([11]);
@@ -455,6 +489,26 @@ describe('the 2026-10-01 index', () => {
     await run({ date: '2026-10-01', control_element: 'DCC', limit: 200 });
 
     expect(fetchedUrls()).toEqual([ALL_URL]);
+  });
+
+  it('keeps a settled nonempty index cached even when a local query matches no rows', async () => {
+    const clock = createClock('2026-10-02T01:01:00Z');
+    services.dispose();
+    services = installServices({ fetch: harness.fetch, now: clock.now });
+
+    const empty = await run({ date: '2026-10-01', query: 'FCAXDNE' });
+    expect(structured(empty)).toMatchObject({ advisories: [], totalCount: 0 });
+    expect(contentText(empty)).toContain('No advisories on this page.');
+    clock.advance(6 * 60 * 60_000 - 1);
+    expect(structured(await run({ date: '2026-10-01', limit: 1 }))).toMatchObject({
+      totalCount: 154,
+      nextOffset: 1,
+    });
+    expect(fetchedUrls()).toEqual([ALL_URL]);
+
+    clock.advance(1);
+    await run({ date: '2026-10-01', limit: 1 });
+    expect(fetchedUrls()).toEqual([ALL_URL, ALL_URL]);
   });
 });
 
