@@ -412,12 +412,7 @@ function reasonOf(error: unknown): unknown {
 }
 
 function renderCounts(counts: Counts): string {
-  const parts = EVENT_TYPES.flatMap((type) => {
-    const count = counts[type];
-    if (count === undefined) return [`${type} unknown`];
-    return count > 0 ? [`${type} ${count}`] : [];
-  });
-  return `**By type:** ${parts.length > 0 ? parts.join(' · ') : 'none'}`;
+  return `**By type:** ${EVENT_TYPES.map((type) => `${type} ${counts[type] ?? 'unknown'}`).join(' · ')}`;
 }
 
 export const listActiveEvents = tool('faa_delays_list_active_events', {
@@ -575,6 +570,9 @@ export const listActiveEvents = tool('faa_delays_list_active_events', {
       totalActive: all.length,
     });
 
+    const skipped =
+      airportFeed.skippedRows +
+      (enrouteResult.status === 'fulfilled' ? enrouteResult.value.skippedRows : 0);
     const notices = [
       ...unreadableSectionsNotice(airportFeed.unreadableSections),
       ...unreadableSectionsNotice(
@@ -597,11 +595,22 @@ export const listActiveEvents = tool('faa_delays_list_active_events', {
       );
     }
     if (filter && events.length === 0 && all.length > 0) {
+      const readableTypes = filter.filter((type) => countsByType[type] !== undefined);
+      const types = readableTypes.join(' or ');
+      const incompleteAirportFeed =
+        airportFeed.skippedRows > 0 || airportFeed.unreadableSections?.length;
+      const summary = incompleteAirportFeed
+        ? `No ${types} events were found in the readable feed rows`
+        : `No active ${types} events`;
+      const otherEvents =
+        skipped > 0 || notices.length > 0
+          ? `${all.length} other ${all.length === 1 ? 'event was' : 'events were'} read`
+          : `${all.length} other events are active`;
       notices.push(
-        `No active ${filter.join(' or ')} events; ${all.length} other events are active (see countsByType). Call faa_delays_list_active_events without event_types to see them.`,
+        `${summary}; ${otherEvents} (see countsByType). Call faa_delays_list_active_events without event_types to see them.`,
       );
     }
-    if (all.length === 0 && enRouteFeed === 'ok' && notices.length === 0) {
+    if (all.length === 0 && enRouteFeed === 'ok' && notices.length === 0 && skipped === 0) {
       notices.push(
         'The FAA reports no active traffic management events nationwide. Call faa_delays_get_operations_plan for programs expected later today.',
       );
@@ -631,9 +640,6 @@ export const listActiveEvents = tool('faa_delays_list_active_events', {
         if (stale) notices.push(stale);
       }
     }
-    const skipped =
-      airportFeed.skippedRows +
-      (enrouteResult.status === 'fulfilled' ? enrouteResult.value.skippedRows : 0);
     if (skipped > 0) notices.push(skippedRowsNotice(skipped));
     if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
 

@@ -238,7 +238,9 @@ describe('results', () => {
     expect(rendered.indexOf('### closure_notam — SNA')).toBeLessThan(
       rendered.indexOf('### ground_stop — ASE'),
     );
-    expect(rendered).toContain('**By type:** ground_stop 2 · closure_notam 6');
+    expect(rendered).toContain(
+      '**By type:** airport_closure 0 · ground_stop 2 · ground_delay_program 0 · airspace_flow_program 0 · arrival_delay 0 · departure_delay 0 · closure_notam 6 · deicing 0',
+    );
 
     const filtered = await run({ event_types: 'closure_notam' });
     expect(locations(filtered)).toEqual([
@@ -819,6 +821,34 @@ describe('enrichment and filtering', () => {
     );
   });
 
+  it.each([
+    ['skipped airport', [{ groundStop: {} }]],
+    ['unreadable section', [{ airportId: 'SEA', groundStop: 'unreadable' }]],
+  ])('qualifies the filtered zero when airport data was partial (%s)', async (_case, partial) => {
+    services.dispose();
+    setup({
+      'airport-events': [{ airportId: 'SNA', freeForm: { text: 'GA restrictions' } }, ...partial],
+      'enroute-events': [],
+    });
+    const result = await run({ event_types: 'gs' });
+    expect(structured(result).countsByType.ground_stop).toBe(0);
+    for (const surface of [structured(result).notice, contentText(result)]) {
+      expect(surface).toContain('No ground_stop events were found in the readable feed rows');
+      expect(surface).not.toContain('No active ground_stop');
+    }
+  });
+
+  it('keeps a readable empty AFP result without declaring an incomplete nationwide snapshot quiet', async () => {
+    services.dispose();
+    setup({ 'airport-events': [{ airportId: 'SEA' }, { groundStop: {} }], 'enroute-events': [] });
+    const result = await run({ event_types: 'afp' });
+    for (const surface of [structured(result).notice, contentText(result)]) {
+      expect(surface).toContain('No Airspace Flow Programs are active');
+      expect(surface).toContain('1 FAA feed row could not be read');
+      expect(surface).not.toContain('no active traffic management events nationwide');
+    }
+  });
+
   describe('zero-result page', () => {
     beforeEach(() => {
       services.dispose();
@@ -849,7 +879,9 @@ describe('enrichment and filtering', () => {
       expect(data.notice).toContain(
         'The FAA reports no active traffic management events nationwide.',
       );
-      expect(contentText(result)).toContain('**By type:** none');
+      expect(contentText(result)).toContain(
+        '**By type:** airport_closure 0 · ground_stop 0 · ground_delay_program 0 · airspace_flow_program 0 · arrival_delay 0 · departure_delay 0 · closure_notam 0 · deicing 0',
+      );
     });
 
     it('adds the no-AFP notice when the filter asks for AFPs', async () => {
@@ -1015,6 +1047,39 @@ describe('en-route degrade paths', () => {
     expect(mixed.isError).toBeFalsy();
     expect(locations(mixed)).toEqual(['ground_stop:DEN']);
   });
+
+  it.each([
+    ['format_changed', {}],
+    ['unavailable', () => new Response('down', { status: 503 })],
+  ])(
+    'limits the empty-filter notice to known counts when en-route is %s',
+    async (state, enRoute) => {
+      services.dispose();
+      setup({
+        'airport-events': [{ airportId: 'SNA', freeForm: { text: 'GA restrictions' } }],
+        'enroute-events': enRoute,
+      });
+
+      const result = await withLadder(() => run({ event_types: ['gs', 'afp'] }));
+      const data = structured(result);
+      expect(data).toMatchObject({
+        appliedEventTypes: ['ground_stop', 'airspace_flow_program'],
+        enRouteFeed: state,
+        events: [],
+        totalActive: 1,
+        shown: 0,
+      });
+      expect(data.countsByType.ground_stop).toBe(0);
+      expect(data.countsByType).not.toHaveProperty('airspace_flow_program');
+      for (const surface of [data.notice, contentText(result)]) {
+        expect(surface).toContain('No active ground_stop events');
+        expect(surface).toContain('Airspace Flow Programs are missing');
+      }
+      expect(contentText(result)).toContain(
+        '**By type:** airport_closure 0 · ground_stop 0 · ground_delay_program 0 · airspace_flow_program unknown · arrival_delay 0 · departure_delay 0 · closure_notam 1 · deicing 0',
+      );
+    },
+  );
 
   it('rethrows the en-route failure when AFPs are the only type requested', async () => {
     services.dispose();
