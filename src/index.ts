@@ -18,8 +18,9 @@ let upstreamClients: Disposable[] = [];
 await createApp({
   name: 'faa-traffic-delays-mcp-server',
   title: 'faa-traffic-delays-mcp-server',
-  instructions: `${INSTRUCTIONS} Airport batches accept up to 100 submitted codes, process the first 25 distinct airports, and return omittedAirports for the next call. Use faa_delays_list_advisories query to find an FCA or reroute named in the plan by its subject or details.`,
+  instructions: `${INSTRUCTIONS} Airport batches accept up to 100 submitted codes, process the first 25 distinct airports, and return omittedAirports for the next call. The operations plan's airspaceFlowProgramsPlanned lists planned AFPs when the advisory reports them. Use faa_delays_list_advisories query to find an FCA, reroute or AFP by a name in its control element, subject or details.`,
   sessionMode: 'stateless',
+  usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
   tools: allToolDefinitions,
   skills: 'skills',
   setup(core) {

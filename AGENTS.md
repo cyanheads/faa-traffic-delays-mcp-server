@@ -3,7 +3,7 @@
 **Server:** faa-traffic-delays-mcp-server
 **Package:** `@cyanheads/faa-traffic-delays-mcp-server`
 **Version:** 0.3.1
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.22`
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.26`
 **Engines:** Bun ≥1.4.4, Node ≥24.0.0
 **MCP SDK:** `@modelcontextprotocol/server` ^2.4.0
 **Zod:** ^4.6.7
@@ -48,14 +48,14 @@ Use the existing definitions as the server-specific examples:
 
 - [get-airport-status.tool.ts](src/mcp-server/tools/definitions/get-airport-status.tool.ts) validates every airport code against the bundled NASR directory before any upstream request (`ctx.fail('unknown_airport', …)`), fetches the primary and secondary feeds with `Promise.allSettled`, rethrows only the primary leg (or any leg once `ctx.signal.aborted`), and reports a degraded secondary leg through `ctx.enrich.notice()`.
 - [list-active-events.tool.ts](src/mcp-server/tools/definitions/list-active-events.tool.ts) declares required enrichment fields (`totalActive`, `shown`, `countsByType`, `appliedEventTypes`, `enRouteFeed`) written in one `ctx.enrich({ … })` call, with `enrichmentTrailer` labels and renders for `content[]`.
-- [get-advisory.tool.ts](src/mcp-server/tools/definitions/get-advisory.tool.ts) normalizes inputs in `z.preprocess` (`"ADVZY 082"` → `82`, `MM/DD/YYYY` → `YYYY-MM-DD`), accepts the advisory reference's own field name via `inputAliases`, returns a missing advisory as `found: false` with `guidance` rather than an error, and discloses a cut text with `ctx.enrich.truncated()`.
+- [get-advisory.tool.ts](src/mcp-server/tools/definitions/get-advisory.tool.ts) normalizes inputs in `z.preprocess` (`"ADVZY 082"` → `82`, `MM/DD/YYYY` → `YYYY-MM-DD`), accepts the advisory reference's own field name via `inputAliases`, and returns either the complete advisory text or `found: false` with discovery guidance.
 
 Server-specific conventions:
 
 - **Upstream fetch boundary.** Both HTTP services go through [`FaaHttpClient`](src/services/upstream/faa-http-client.ts): plain `fetch` with a 200-only accept-list (a 404 on a known path means the contract changed; a 200 can be an HTML maintenance page), `withRetry` under a 20 s deadline, a per-host `createPacer`, an 8 s per-attempt timer, and a per-host body ceiling (`maxBodyBytes`) the streamed read stops at. Never swap in `fetchWithTimeout` — it would classify a contract change as `NotFound`.
 - **Failure reasons come from the service.** Services throw with `data.reason` (`feed_unavailable`, `upstream_rate_limited`, `retry_deadline_exceeded`, `pacer_shed`, `feed_contract_changed`, `advisory_service_unavailable`, `advisory_contract_changed`). Every calling tool declares each reason it can receive, with `thrownBy: 'service'` and a recovery that names that tool.
 - **Tolerant parsing.** Feed bodies are `unknown`, read field by field in [`feed-parsers.ts`](src/services/nas-status/feed-parsers.ts). A wrong top-level shape is `feed_contract_changed`; a row without its key is skipped and counted (`skippedRows` → a `notice`); a wrong-typed field is omitted and logged once, never coerced.
-- **Cache, not `ctx.state`.** The feeds are public and identical for every tenant, so they live in the in-process [`TtlCache`](src/services/upstream/ttl-cache.ts) with single-flight loading (feeds 60 s, pacing airports 6 h, advisories 6 h; advisory misses and per-date advisory indexes 60 s until their UTC date has been over an hour, then 6 h). The shared fetch never takes one caller's signal and logs through the global `logger` with a `RequestContext`; an expired entry is never served when a refresh fails. The advisory caches store a `structuredClone` of each parsed value, so an entry never holds a slice of the fetched page.
+- **Cache, not `ctx.state`.** The feeds are public and identical for every tenant, so they live in the in-process [`TtlCache`](src/services/upstream/ttl-cache.ts) with single-flight loading (feeds 60 s, pacing airports and issued advisories 6 h). Advisory misses and empty indexes expire after 60 s. Non-empty indexes cache for 60 s until an hour past the end of their UTC date, then for 6 h. The shared fetch never takes one caller's signal and logs through the global `logger` with a `RequestContext`; an expired entry is never served when a refresh fails. The advisory caches store a `structuredClone` of each parsed value, so an entry never holds a slice of the fetched page.
 - **FAA-authored text in `format()`.** Render reasons, NOTAMs, comments, announcements, and advisory text through [`format-helpers.ts`](src/mcp-server/tools/format-helpers.ts) (`inline`, `cell`, `blockquote`, `fenced`), so punctuation and quoted line breaks survive Markdown rendering. A value the FAA did not report is named or left out, never shown as a placeholder.
 - **Advisory URLs are server-built.** Feed and index links carry unencoded spaces or relative paths and are only mined for `advn` and `adv_date` ([`advisory-ref.ts`](src/services/advisory/advisory-ref.ts)); no caller- or upstream-supplied URL reaches `fetch` or the output.
 - **Airport directory.** [`nasr-airports.generated.ts`](src/services/airport-directory/nasr-airports.generated.ts) is generated by `bun run refresh:airports` from the FAA NASR subscription — never hand-edited, never fetched at runtime. It declares the table `NASR_AIRPORTS_TSV: string` so `tsc` does not repeat it as a literal type in the `.d.ts`.
@@ -63,6 +63,8 @@ Server-specific conventions:
 ### Server config
 
 No server-specific environment variables. FAA hosts, cache TTLs, retry budgets, and pacer limits are constants in the services, so there is no `src/config/`. Adding a variable means a `server-config.ts` with `parseEnvConfig` plus entries in `.env.example`, `server.json`, `manifest.json`, both plugin manifests, and the README configuration table.
+
+`parseEnvConfig` loads `.env` before parsing on Node and Bun, including at module scope. Call it in `setup()` when possible so a `ConfigurationError` reaches the startup banner.
 
 ### Server identity and instructions
 
@@ -91,6 +93,8 @@ Handlers receive a unified `ctx` object. The properties this server uses:
 ## Errors
 
 Handlers throw — the framework catches, classifies, and formats.
+
+Declared `retryable` values also reach service failures as `data.retryable` unless the service supplies its own value. The text response mirrors it as `retryable` or `not retryable`.
 
 **Recommended: typed error contract.** Declare `errors: [{ reason, code, when, recovery, retryable?, severity?, thrownBy? }]` on `tool()` / `resource()` to receive `ctx.fail(reason, …)` typed against the reason union. TypeScript catches typos at compile time, `data.reason` is auto-populated for observability, linter enforces conformance against the handler body. `recovery` is required (≥ 5 words, lint-validated) — the single source of truth for the agent's next move. The framework puts it on the wire whenever a failure carrying that `reason` arrives without a hint — a bare `ctx.fail('reason')` or a service throw with `data: { reason }` — as `data.recovery.hint`, mirrored into `content[]` text unless the message already contains it verbatim; override with an explicit `{ recovery: { hint: '...' } }` when dynamic runtime context matters. Every error envelope also carries `data.requestId`, the id the server's log records for that call carry, and `content[]` closes with `(reason … · request <id>)`. Mark an entry the service layer throws with `thrownBy: 'service'` so `error-contract-unthrown` skips it — lint-only metadata, nothing at runtime reads it. Baseline codes (`InternalError`, `ServiceUnavailable`, `Timeout`, `ValidationError`, `SerializationError`, `RequestCancelled`) bubble freely and don't need declaring.
 
@@ -256,7 +260,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run audit:fix` | `bun audit fix` — upgrade vulnerable packages to the lowest safe version within existing ranges (`--dry-run` previews, `--latest` rewrites ranges). First response when `devcheck` flags a transitive advisory; then `bun update <name>`, then `bun dedupe` |
 | `bun run audit:refresh` | Delete `bun.lock` and reinstall. Last resort after `audit:fix`, `bun update <name>`, and `bun dedupe` — re-resolves every ranged dep (the framework pin included) and rewrites the lockfile as `lockfileVersion: 2` |
 | `bun run lint:mcp` | Run the MCP definition linter standalone (rule catalog: `api-linter` skill) |
-| `bun run lint:packaging` | Packaging surface checks — `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree (run by devcheck) |
+| `bun run lint:packaging` | Packaging surface checks — `package.json` author, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree (run by devcheck) |
 | `bun run list-skills` | Print the skill registry |
 | `bun run tree` | Generate directory structure doc |
 | `bun run format` | Auto-fix formatting (safe fixes only) |
@@ -278,11 +282,11 @@ When you complete a skill's checklist, check the boxes and add a completion time
 
 ## Bundling
 
-`npm run bundle` produces a `.mcpb` extension bundle for one-click install in Claude Desktop. `mcpb pack` reads `.mcpbignore`, not `.gitignore`, so every root path the bundle must not ship — source, tests, docs, caches, logs, agent docs, plugin manifests, gitignored local files — needs a root-anchored line there (`/docs/`, never `docs/`, which also strips `node_modules/*/docs/`); `lint:packaging` names each missing or unanchored line. Root `skills/` ships on purpose. The pack step is followed by `scripts/clean-mcpb.ts`, which prunes dev dependencies (`mcpb clean`) and strips four classes of `node_modules/**` content that root-anchored `.mcpbignore` patterns cannot reach: dependency-shipped agent docs (`framework-skills/`, `skills/`, `.claude/`, `.agents/` at a package root, and `SKILL.md`; a `skills/` deeper in a package, such as the MCP SDK's runtime `dist/ext/skills/`, ships); platform-specific native bindings, which would otherwise lock the bundle to the platform it was packed on; node-gyp build output beside a `binding.gyp` (`config.gypi`, Makefiles, `obj.target/`, `.deps/`, object files and debug symbols), which records the packing machine's paths — compiled `*.node` addons stay; and build-only package files — the framework's `changelog/`, `scripts/`, `templates/`, `CLAUDE.md`, `AGENTS.md`, and config bases (`biome.json`, `vitest.config.base.mjs`, `config/tsconfig.base.json`), and `better-sqlite3`'s `deps/` and `src/` C sources. A server using DataCanvas therefore ships a portable bundle without the DuckDB native — `@duckdb/node-api` is an optional peer loaded lazily, so canvas tools report an actionable install hint and every other tool works normally. MCPB is stdio-only — HTTP and Cloudflare Workers deployments are unaffected. Consumers who don't need it can delete `manifest.json` and `.mcpbignore`; `lint:packaging` skips cleanly.
+`npm run bundle` produces a `.mcpb` extension bundle for one-click install in Claude Desktop. `mcpb pack` reads `.mcpbignore`, not `.gitignore`, so every root path the bundle must not ship — source, tests, docs, caches, logs, agent docs, plugin manifests, gitignored local files — needs a root-anchored line there (`/docs/`, never `docs/`, which also strips `node_modules/*/docs/`); `lint:packaging` names each missing or unanchored line. Root `skills/` ships on purpose. The pack step is followed by `scripts/clean-mcpb.ts`, which prunes dev dependencies (`mcpb clean`) and strips five classes of `node_modules/**` content that root-anchored `.mcpbignore` patterns cannot reach: dependency-shipped agent docs (`framework-skills/`, `skills/`, `.claude/`, `.agents/` at a package root, `CLAUDE.md`, `AGENTS.md`, and `SKILL.md`; a `skills/` deeper in a package, such as the MCP SDK's runtime `dist/ext/skills/`, ships); platform-specific native bindings, which would otherwise lock the bundle to the platform it was packed on; node-gyp build output beside a `binding.gyp` (`config.gypi`, Makefiles, `obj.target/`, `.deps/`, object files and debug symbols), which records the packing machine's paths — compiled `*.node` addons stay; build-only package files — the framework's `changelog/`, `scripts/`, `templates/`, and config bases (`biome.json`, `vitest.config.base.mjs`, `config/tsconfig.base.json`), and `better-sqlite3`'s `deps/` and `src/` C sources; and dependency test suites (`test/`, `tests/`, and `__tests__/` at a package root, plus `*.test.*` and `*.spec.*` scripts). A server using DataCanvas therefore ships a portable bundle without the DuckDB native — `@duckdb/node-api` is an optional peer loaded lazily, so canvas tools report an actionable install hint and every other tool works normally. MCPB is stdio-only — HTTP and Cloudflare Workers deployments are unaffected. Consumers who don't need it can delete `manifest.json` and `.mcpbignore`; `lint:packaging` skips cleanly.
 
 **Adding an env var requires both files:** `server.json` (registry discovery, `environmentVariables[]`) and `manifest.json` (bundle install UX, `mcp_config.env` + `user_config`). `lint:packaging` (run by `devcheck`) verifies the env var names match, that every `user_config` option is wired into `mcp_config.env` as `"X": "${user_config.X}"` (the host substitutes nothing else — `"${X}"` reaches the server as that literal string), and that an optional string option carries `"default": ""`.
 
-**README install badges** (Claude Desktop `.mcpb`, Cursor, VS Code) and the `base64` / `encodeURIComponent` config-generation commands are ship-time concerns — run the `polish-docs-meta` skill, which carries the badge format, layout, and generation snippets in `framework-skills/polish-docs-meta/references/readme.md`.
+**README install badges** (Claude Desktop `.mcpb`, Codex, GitHub Copilot) and the `encodeURIComponent` config-generation command are covered in `framework-skills/polish-docs-meta/references/readme.md`.
 
 ---
 
@@ -334,7 +338,7 @@ import { getNasStatusService } from '@/services/nas-status/nas-status-service.js
 
 ## Checklist
 
-- [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.transform()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`)
+- [ ] Zod schemas: all fields have `.describe()` and use JSON-Schema-serializable types. Input transforms list as their input type. Output transforms are unsupported.
 - [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). When regex/length constraints matter, use `z.union([z.literal(''), z.string().regex(...).describe(...)])` — literal variants are exempt from `describe-on-fields`.
 - [ ] JSDoc `@fileoverview` + `@module` on every file
 - [ ] `ctx.log` for request-scoped logging; shared single-flight fetches log through `logger` with a `RequestContext`

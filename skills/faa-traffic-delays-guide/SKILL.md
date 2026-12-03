@@ -4,7 +4,7 @@ description: Gates and workflows for the faa_delays_* tools over FAA ground stop
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.1"
+  version: "1.2"
 ---
 
 ## Scope
@@ -25,7 +25,7 @@ Not covered; say so rather than infer it:
 | Advisory number + UTC date | the advisory reference on program rows and on the plan; a faa_delays_list_advisories row | faa_delays_get_advisory |
 | ARTCC code (ZOA) | `artcc` on every airport-status row; the ARTCC part of a control element (SFO/ZOA) | a program's `includedFacilities`; the control element filter |
 | Control element (SFO/ZOA, PHLC/ZNY, DCC for national advisories) | faa_delays_list_advisories rows | the control element filter |
-| FCA, reroute, or AFP name (FCA010:MEM_BLUZZ_PARTIAL) | advisory row `details`; plan advisory text; the location of an airspace_flow_program event | the text query of faa_delays_list_advisories |
+| FCA, reroute, or AFP name (FCA010:MEM_BLUZZ_PARTIAL, FCAP93) | the advisory's control element, subject or details, the plan advisory text, or an airspace_flow_program event's location | `query` in faa_delays_list_advisories searches all three index columns |
 
 ## Gates
 
@@ -68,7 +68,7 @@ The row gives the reason, the scheduled `endTime`, and for a ground stop its pro
 
 For a GDP, PROGRAM RATE is the arrivals per hour the program meters to: one slash-separated value per hour, starting at the hour ARRIVALS ESTIMATED FOR opens (16 values for 1630Z–0759Z). Compare it with the row's airport arrival rate (AAR), present only when the feed lists the airport with a runway configuration, which not every listed airport has.
 
-A program that has ended is gone from the feed. Find it with faa_delays_list_advisories on today's UTC date and the one before.
+A program that has ended leaves the active feed. For a quiet airport, call faa_delays_list_advisories with that airport as `control_element`, once for today's UTC date and once for the day before.
 
 ### Which airports are worst right now
 
@@ -81,3 +81,5 @@ Call faa_delays_list_advisories for each UTC date the period covers, narrowed by
 ### Trouble later today at an airport or metro area
 
 Request every airport in the area; the plan can name a metro area's airports together (SEA/BFI). Date the plan, read `plannedPrograms` and the en-route items, and read the plan advisory's TERMINAL CONSTRAINTS and runway closure list for those airports (see Date the operations plan).
+
+For expected Airspace Flow Programs, read `airspaceFlowProgramsPlanned` on faa_delays_get_operations_plan. An empty list means the FAA printed `NONE` in that section. If the field is absent, planned AFP activity is unknown. Check faa_delays_list_active_events for programs already in effect.
