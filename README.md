@@ -39,7 +39,7 @@ Live US air traffic status from the FAA Command Center, the source behind [nasst
 | `faa_delays_list_active_events` | Every active event across the National Airspace System, Airspace Flow Programs included, sorted by severity with per-type counts |
 | `faa_delays_get_operations_plan` | The Command Center's operations plan: programs and initiatives expected later today, with planned time, likelihood, and the advisory’s send time when available |
 | `faa_delays_get_advisory` | Full text of one ATCSCC advisory by number and UTC date: program rate, scope, comments, and the plan's constraints |
-| `faa_delays_list_advisories` | The ATCSCC advisories issued on one UTC date, newest first, with their numbers: programs as issued, proposed, revised, and canceled, reroutes, and the operations plan |
+| `faa_delays_list_advisories` | ATCSCC advisories for one UTC date or up to 20 consecutive dates, newest first, including proposed, revised and canceled programs, reroutes, and the operations plan |
 | `faa_delays_list_reference` | Decode event types, traffic-management terms, ARTCC codes, the FAA pacing airports, and identifier formats |
 
 ### Agent skill
@@ -54,7 +54,7 @@ Live US air traffic status from the FAA Command Center, the source behind [nasst
 - One row per airport, in request order: `status` (`closed`, `ground_stop`, `ground_delay_program`, `delays`, `restrictions_only`, `no_active_events`), `listedInFeed`, `airportName`, `artcc`, coordinates, and each active event (`groundStop`, `groundDelayProgram` with a per-15-minute `delayProfile`, `arrivalDelay` / `departureDelay`, `closure` and `closureNotam` with their NOTAM text, `deicing`). A full closure in effect sets `closed` even when the FAA files it under `closureNotam`. A restriction limited to named traffic keeps its narrower scope. A closure the NOTAM schedules `DLY HHMM-HHMM` carries `dailyWindowUtc` and `inEffect`; outside its window it does not set `status` to `closed`
 - `runwayConfiguration` (runways and `arrivalRatePerHour`) appears only for airports the feed lists. PHX reports `timezone: "America/Phoenix"` with `reportedTimezone: "US/Mountain"`
 - `plannedPrograms`: the operations plan's terminal items naming the airport, with the plan's `advisory`; `[]` when the plan names it nowhere (not an all-clear), absent when the plan could not be read
-- For a quiet airport, the notice points to recent advisories. Search each airport as `control_element` on today's UTC date and the preceding UTC date to look for a program that already ended.
+- For a quiet airport, look for programs that already ended. Call `faa_delays_list_advisories` with the airport as `control_element`, yesterday’s UTC date as `start_date` and today’s as `end_date`.
 
 ---
 
@@ -68,7 +68,7 @@ Live US air traffic status from the FAA Command Center, the source behind [nasst
 
 ### `faa_delays_get_operations_plan` <sub>tool</sub>
 
-- No input; `terminalPlanned` and `enRoutePlanned` items carry `text`, `timeQualifier` (`after`, `until`, `by`, `between`), `timeUtc` (`HHMM` with no date), and `likelihood` (`possible`, `probable`, `expected`)
+- With no input, returns `terminalPlanned` and `enRoutePlanned`. Each item carries `text` and, when available, `likelihood` (`possible`, `probable`, `expected`), `timeQualifier` (`after`, `until`, `by`, `between`) and `timeUtc` (no date). A clock such as `AFTER 0200` gives `after` and `0200` whether it appears in the FAA’s time field or in the event text.
 - Terminal items also carry `airports`, the FAA identifiers they name (`SEA/BFI` → `SEA`, `BFI`), absent when they name none, such as a metro area or an ARTCC
 - `airspaceFlowProgramsPlanned` lists the linked advisory's planned Airspace Flow Programs in FAA wording and order. An empty list means the FAA explicitly printed `NONE`. An absent field means the section was unavailable.
 - `sentAt` dates the linked advisory in UTC. A missing link, unreadable page, or missing send time leaves the field absent with a notice. `advisory` opens the full text with `faa_delays_get_advisory`, including the EVENT TIME that dates the planned items.
@@ -80,15 +80,17 @@ Live US air traffic status from the FAA Command Center, the source behind [nasst
 
 - `advisory_number` (1–999) and `date` (UTC, `YYYY-MM-DD`; `MM/DD/YYYY` accepted), taken from a `faa_delays_list_advisories` row or an `advisory` reference. Numbers restart at 1 each UTC day; past advisories stay readable
 - Returns `title`, `controlElement`, `subject`, `effectiveTime` as printed (`DDHHMM-DDHHMM`) with its `effectiveStart` and `effectiveEnd` in ISO 8601 UTC, `sentAt` in ISO 8601 UTC, and the full `text`. An unknown number returns `found: false` with `guidance` pointing to `faa_delays_list_advisories`
-- The fenced text preserves FAA tab stops. An unreadable advisory can return `advisory_service_unavailable` or `advisory_contract_changed`.
+- The fenced text preserves FAA tab stops. The server retries a `No message.` placeholder and caches only a recovered advisory. An unreadable advisory can return `advisory_service_unavailable` or `advisory_contract_changed`.
 
 ---
 
 ### `faa_delays_list_advisories` <sub>tool</sub>
 
-- `date` (UTC, `YYYY-MM-DD`; `MM/DD/YYYY` accepted; no later than tomorrow; default today), optional `categories` (`ground_stop`, `ground_delay_program`, `airspace_flow_program`, `ctop`, `route`, `other`; aliases `gs`, `gdp`, `afp`), `control_element` (an airport by FAA or ICAO code, an ARTCC, or `DCC` for national advisories), `limit` (default 50; 999 returns any date whole), and `offset`
-- `query` matches a case-insensitive substring in `controlElement`, `subject`, or `details`. For example, `query: "FCAP93"` finds an AFP named in the control-element column.
-- Rows are newest first: `number` and `date` (for `faa_delays_get_advisory`), `controlElement`, `subject`, `details`, and `sentAt`. `totalCount` counts every match and `nextOffset` is present while more remain; no matches returns an empty list with a `notice`
+- Use `date` for one UTC date (default today) or `start_date` and `end_date` together for up to 20 days, inclusive. All accept `YYYY-MM-DD`, `MM/DD/YYYY` or `M/D/YYYY` through tomorrow UTC.
+- Narrow by `categories` (`ground_stop`, `ground_delay_program`, `airspace_flow_program`, `ctop`, `route`, `other`, with aliases `gs`, `gdp`, `afp`) and `control_element` (FAA or ICAO airport code, ARTCC, facility pair or `DCC`). As with `event_types`, blanks leave the filter unset and commas alone are invalid.
+- `query` matches a literal substring in each control element, subject and details line separately. For reroute cancellations it also checks the first nonblank line of the advisory. `FCAP93` finds an AFP by its control element. The search ignores case and diacritics, collapses whitespace and treats curly quotes and common dash variants like their keyboard equivalents. `appliedQuery` keeps the trimmed original. A query made only of combining marks and spaces is invalid.
+- Filters apply before paging across all dates, newest first. Pass `nextOffset` as `offset` with the same filters. `limit` defaults to 50. Use 999 for a whole day or a larger value for a range. A search with no matches returns an empty list and a `notice`. Each row carries its own `number` and `date` for `faa_delays_get_advisory`, plus `controlElement`, `subject`, `details` and `sentAt` when available.
+- For a range, `date` is the requested `endDate`. `startDate`, `daysRead` and `daysUnavailable` show the span and index coverage. A day with an empty index counts as read. Check `notice` for missing indexes, skipped rows or unverified cancellations. Under load, cancellation checks yield to index and individual advisory reads. When `partial` is true, `totalCount` counts known matches only. Retry from offset 0 when coverage changes.
 
 ---
 

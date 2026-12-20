@@ -4,7 +4,7 @@ description: Gates and workflows for the faa_delays_* tools over FAA ground stop
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.2"
+  version: "1.3"
 ---
 
 ## Scope
@@ -25,7 +25,7 @@ Not covered; say so rather than infer it:
 | Advisory number + UTC date | the advisory reference on program rows and on the plan; a faa_delays_list_advisories row | faa_delays_get_advisory |
 | ARTCC code (ZOA) | `artcc` on every airport-status row; the ARTCC part of a control element (SFO/ZOA) | a program's `includedFacilities`; the control element filter |
 | Control element (SFO/ZOA, PHLC/ZNY, DCC for national advisories) | faa_delays_list_advisories rows | the control element filter |
-| FCA, reroute, or AFP name (FCA010:MEM_BLUZZ_PARTIAL, FCAP93) | the advisory's control element, subject or details, the plan advisory text, or an airspace_flow_program event's location | `query` in faa_delays_list_advisories searches all three index columns |
+| FCA, reroute, or AFP name (FCA010:MEM_BLUZZ_PARTIAL, FCAP93) | the advisory's control element, subject or details, the plan advisory text, or an airspace_flow_program event's location | `query` in faa_delays_list_advisories searches all three index columns and the opening line of reroute cancellations |
 
 ## Gates
 
@@ -41,7 +41,7 @@ Not covered; say so rather than infer it:
 
 **An empty `plannedPrograms` is not "no trouble expected".** It holds the plan's terminal ground-stop and delay-program items that name the airport, with times as written. En-route items (ORD/MDW ARRIVAL ROUTES POSSIBLE) stay in the plan's en-route list, and terminal constraints (weather by airport) and runway closures appear only in the plan advisory's text. `likelihood` is absent when the FAA used another word (LIKELY); read the item text then.
 
-**Work in UTC dates.** `timezone` appears only on the FAA pacing airports (the major contiguous-US airports faa_delays_list_reference lists); convert any other airport from its state or coordinates with a time-zone source. A US evening falls on the next UTC date, and advisory dates are UTC issue dates: SFO's GDP issued on 2026-11-03 was canceled by advisory 13 of 2026-11-04, sent at 04:31Z. For "today", "this evening", or "yesterday" in local terms, read both UTC dates.
+**Work in UTC dates.** `timezone` appears only on the FAA pacing airports (the major contiguous-US airports faa_delays_list_reference lists); convert any other airport from its state or coordinates with a time-zone source. A US evening falls on the next UTC date, and advisory dates are UTC issue dates: SFO's GDP issued on 2026-11-03 was canceled by advisory 13 of 2026-11-04, sent at 04:31Z. For "today", "this evening", or "yesterday" in local terms, search both UTC dates in one range.
 
 **Filter the advisory index two ways before calling it empty.** The control element filter matches only the index's control element column, and the FAA files some airport advisories under another facility: EWR arrival delays as PHLC/ZNY, south Florida arrival delays as ZMA/DCC. Also filter by the airport's ARTCC, or query its identifier, before saying an airport had no advisories.
 
@@ -68,7 +68,7 @@ The row gives the reason, the scheduled `endTime`, and for a ground stop its pro
 
 For a GDP, PROGRAM RATE is the arrivals per hour the program meters to: one slash-separated value per hour, starting at the hour ARRIVALS ESTIMATED FOR opens (16 values for 1630Z–0759Z). Compare it with the row's airport arrival rate (AAR), present only when the feed lists the airport with a runway configuration, which not every listed airport has.
 
-A program that has ended leaves the active feed. For a quiet airport, call faa_delays_list_advisories with that airport as `control_element`, once for today's UTC date and once for the day before.
+A program that has ended leaves the active feed. For a quiet airport, call faa_delays_list_advisories with that airport as `control_element`, the preceding UTC date as `start_date` and today’s UTC date as `end_date`.
 
 ### Which airports are worst right now
 
@@ -76,7 +76,9 @@ faa_delays_list_active_events sorts by event severity and reported delay. A full
 
 ### What happened earlier, or on a past date
 
-Call faa_delays_list_advisories for each UTC date the period covers, narrowed by categories, the airport's control element and ARTCC, or a text query. Then call faa_delays_get_advisory per row for its text.
+Call faa_delays_list_advisories with `date` or an inclusive `start_date` and `end_date`. Split longer periods into spans of at most 20 UTC dates. Narrow by category, airport or ARTCC. For a named reroute, use `query` with the route name. A pasted accent or typographic dash is fine. A cancellation can match even when the name is missing from its index row. Read it with faa_delays_get_advisory using the row’s `date` and `number`. The range’s top-level `date` is its requested end, and numbers restart every UTC day.
+
+Follow `nextOffset` with the same filters. Check `partial`, `daysUnavailable` and `notice` before reporting a total or saying nothing matched. A date in `daysRead` can still have an unreadable cancellation. If coverage changes, page again from offset zero so a newly readable day cannot shift a match past you.
 
 ### Trouble later today at an airport or metro area
 
