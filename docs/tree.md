@@ -1,6 +1,6 @@
 # faa-traffic-delays-mcp-server - Directory Structure
 
-Generated on: 2026-12-03 12:11:56
+Generated on: 2026-12-20 22:48:48
 
 ```text
 faa-traffic-delays-mcp-server/
@@ -28,6 +28,7 @@ faa-traffic-delays-mcp-server/
 │   ├── 0.2.x/
 │   ├── 0.3.x/
 │   ├── 0.4.x/
+│   ├── 0.5.x/
 │   └── template.md
 ├── docs/
 │   └── design.md
@@ -154,8 +155,10 @@ faa-traffic-delays-mcp-server/
 │   │       │   ├── list-advisories.tool.ts
 │   │       │   └── list-reference.tool.ts
 │   │       ├── advisory-date.ts
+│   │       ├── advisory-search.ts
 │   │       ├── closure-window.ts
 │   │       ├── format-helpers.ts
+│   │       ├── normalize-filter.ts
 │   │       ├── notices.ts
 │   │       └── schemas.ts
 │   ├── services/
@@ -254,6 +257,7 @@ faa-traffic-delays-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 

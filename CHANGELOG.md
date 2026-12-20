@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.5.0](changelog/0.5.x/0.5.0.md) — 2026-12-20 · ⚠️ Breaking
+
+Search up to 20 UTC days of FAA advisories and find reroute cancellations by name.
+
 ## [0.4.0](changelog/0.4.x/0.4.0.md) — 2026-12-03 · ⚠️ Breaking
 
 Complete FAA advisory text and planned Airspace Flow Programs
