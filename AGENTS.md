@@ -162,7 +162,9 @@ src/
         [tool-name].tool.ts             # Tool definitions
       schemas.ts                        # Shared output schemas (advisory ref, delay profile, planned item, event types)
       advisory-date.ts                  # Advisory date input shared by faa_delays_get_advisory and faa_delays_list_advisories
+      advisory-search.ts                # Search daily indexes and check reroute cancellations under one deadline
       closure-window.ts                 # Daily closure window shared by the two feed tools: fields, in effect at fetchedAt, next window
+      normalize-filter.ts               # Parse event_types and categories, including aliases and delimited lists
       notices.ts                        # Shared notice fragments (stale delay, daily closure window, skipped rows)
       format-helpers.ts                 # Markdown rendering for FAA-authored text
 scripts/
