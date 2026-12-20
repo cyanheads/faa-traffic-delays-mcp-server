@@ -98,7 +98,7 @@ it('points to history once for quiet processed FAA airport IDs in a capped mixed
     .slice(0, 22);
   const result = await run({ airports: ['KSNA', 'SEA', 'SNA', 'PDX', ...moreAirports, 'BOS'] });
   const notice = noticeOf(result);
-  const history = `For recent programs at quiet airports (SNA, PDX, ${moreAirports.join(', ')}), call faa_delays_list_advisories with each airport as control_element, checking today's UTC date and the previous UTC date in separate calls.`;
+  const history = `For recent programs at quiet airports (SNA, PDX, ${moreAirports.join(', ')}), call faa_delays_list_advisories with each airport as control_element, yesterday’s UTC date as start_date and today’s UTC date as end_date.`;
 
   expect(result.structuredContent).toMatchObject({
     cap: 25,
@@ -1044,7 +1044,7 @@ describe('empty and partial feeds', () => {
       'None of the processed airports has an active FAA traffic management event.',
     );
     expect(noticeOf(result)).toContain(
-      "For recent programs at quiet airports (SEA, ORD), call faa_delays_list_advisories with each airport as control_element, checking today's UTC date and the previous UTC date in separate calls.",
+      'For recent programs at quiet airports (SEA, ORD), call faa_delays_list_advisories with each airport as control_element, yesterday’s UTC date as start_date and today’s UTC date as end_date.',
     );
     expect(commonmarkTexts(contentText(result))).toContain(noticeOf(result));
     expect(contentText(result)).not.toContain('faa_delays_get_operations_plan');
@@ -1053,7 +1053,7 @@ describe('empty and partial feeds', () => {
   it('points only the quiet airport to history when another airport is active', async () => {
     const result = await run({ airports: ['SEA', 'PDX'] });
     expect(noticeOf(result)).toBe(
-      "For recent programs at quiet airports (PDX), call faa_delays_list_advisories with each airport as control_element, checking today's UTC date and the previous UTC date in separate calls.",
+      'For recent programs at quiet airports (PDX), call faa_delays_list_advisories with each airport as control_element, yesterday’s UTC date as start_date and today’s UTC date as end_date.',
     );
   });
 
@@ -1269,6 +1269,35 @@ describe('planned programs', () => {
       'AFTER 1500 SEA GROUND STOP PROBABLE',
     ]);
     expect(textsOf(bfi)).toEqual(['AFTER 1600 SEA/BFI GROUND STOP/DELAY PROGRAM POSSIBLE']);
+  });
+
+  it('keeps distinct qualifiers at one clock once per airport in a leading group', async () => {
+    services.dispose();
+    const event = '-SEA/BFI GROUND STOP EXPECTED';
+    setup({
+      'operations-plan': plan([
+        { event, time: 'UNTIL 0200' },
+        { event, time: 'AFTER 0200' },
+        { event, time: 'until 0200' },
+      ]),
+    });
+    const result = await run({ airports: ['SEA', 'BFI'] });
+    const item = {
+      advisory: PLAN_ADVISORY,
+      likelihood: 'expected',
+      text: 'SEA/BFI GROUND STOP EXPECTED',
+      timeUtc: '0200',
+    };
+    expect(rowsOf(result)).toHaveLength(2);
+    for (const row of rowsOf(result)) {
+      expect(row.plannedPrograms).toEqual([
+        { ...item, timeQualifier: 'until' },
+        { ...item, timeQualifier: 'after' },
+      ]);
+    }
+    const text = contentText(result);
+    expect(text.match(/until 0200 UTC · expected/g)).toHaveLength(2);
+    expect(text.match(/after 0200 UTC · expected/g)).toHaveLength(2);
   });
 
   it('passes items through with the plan times as written, a lapsed UNTIL item included', async () => {

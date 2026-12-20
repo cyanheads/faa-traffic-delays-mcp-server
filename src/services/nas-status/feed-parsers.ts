@@ -633,9 +633,13 @@ export function parsePlannedEvent(event: string, time: string | undefined): Plan
     .replace(/^\s*-\s*/, '')
     .replace(/ {2,}/g, ' ')
     .trim();
-  const match = QUALIFIER_PATTERN.exec(text);
-  const timeQualifier = match?.[1]?.toLowerCase() as TimeQualifier | undefined;
-  const timeUtc = time?.trim() || match?.[2];
+  const clock = time?.trim();
+  const match = clock && QUALIFIER_PATTERN.exec(clock);
+  // Only split a whole clock in the separate field. A prefix match could discard a window end.
+  const separate = match && match[0] === clock ? match : undefined;
+  const qualifier = separate ?? QUALIFIER_PATTERN.exec(text);
+  const timeQualifier = qualifier?.[1]?.toLowerCase() as TimeQualifier | undefined;
+  const timeUtc = separate?.[2] || clock || qualifier?.[2];
   const lastWord = text.split(/\s+/).at(-1)?.toLowerCase();
   const likelihood = lastWord && LIKELIHOODS.has(lastWord) ? (lastWord as Likelihood) : undefined;
   return {
@@ -661,8 +665,8 @@ export function parseTerminalPlannedEvent(
   time: string | undefined,
 ): TerminalPlannedItem {
   const item = parsePlannedEvent(event, time);
-  // A parsed qualifier and its HHMM are the text's first two words.
-  const skip = item.timeQualifier ? 2 : 0;
+  // A qualifier in the separate time field leaves the airport group first in the event.
+  const skip = QUALIFIER_PATTERN.test(item.text) ? 2 : 0;
   const [group = '', next = ''] = item.text.split(/\s+/, skip + 2).slice(skip);
   const parts = GROUND_WORD.test(next) ? group.split('/') : [];
   const airports = parts.every((part) => AIRPORT_PART.test(part))

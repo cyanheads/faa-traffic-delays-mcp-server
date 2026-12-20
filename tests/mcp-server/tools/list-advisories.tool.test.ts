@@ -7,24 +7,28 @@
  */
 
 import { z } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode, rateLimited } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, rateLimited, validationError } from '@cyanheads/mcp-ts-core/errors';
 import { createFetchMock, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import MarkdownIt from 'markdown-it';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getAdvisory } from '@/mcp-server/tools/definitions/get-advisory.tool.js';
 import { listAdvisories } from '@/mcp-server/tools/definitions/list-advisories.tool.js';
+import { ADVISORY_CATEGORIES } from '@/services/advisory/advisory-ref.js';
 import { getAdvisoryService } from '@/services/advisory/advisory-service.js';
 import {
+  advisoryUrl,
   contentText,
   createClock,
   errorOf,
   hangUntilAborted,
   htmlResponse,
   installServices,
+  type Responder,
   readFixture,
   recoveryHint,
 } from '../../helpers/faa-fakes.js';
 import { withLadder } from '../../helpers/feed-failures.js';
+import { fastestCpuMicros } from '../../helpers/measure-thread-cpu.js';
 
 const INDEX = 'https://www.fly.faa.gov/adv/adv_list?whichAdvisories=ATCSCC';
 const allUrl = (date: string) => `${INDEX}&advisoryCategory=All&date=${date}`;
@@ -67,18 +71,43 @@ const ORD_ROWS = [146, 129, 124, 100, 98, 84, 81, 79, 35];
 let harness: ReturnType<typeof createFetchMock>;
 let services: { dispose: () => void };
 
-function setup(pages: Record<string, () => Response | Promise<Response>>): void {
+function setup(pages: Record<string, Responder>): void {
   harness = createFetchMock(Object.entries(pages).map(([match, respond]) => ({ match, respond })));
   services = installServices({ fetch: harness.fetch, now: createClock().now });
 }
 
-const fixtureRoutes = () =>
+const cancellations = (day: string, routes: Record<number, string>) =>
   Object.fromEntries(
+    Object.entries(routes).map(([number, name]) => [
+      advisoryUrl(Number(number), day),
+      () => htmlResponse(`<PRE>${name} HAS BEEN CANCELLED.\n\nREMARKS:</PRE>`),
+    ]),
+  );
+
+const fixtureRoutes = () => ({
+  ...cancellations('10132026', {
+    43: 'FCA009:ZMA_CARIBBEAN_NORTHBOUND',
+    42: 'FCA008:CAPE_LAUNCH_1B',
+    41: 'FCA010:CAPE_LAUNCH_NB_RRTE_MONITOR',
+    40: 'FCA007:CAPE_LAUNCH_WEST_COAST_1_PARTIAL',
+    39: 'FCA005:NO_AR_ATLANTIC_Y-RTES_TO_MCO_TPA_RSW_AREAS',
+    35: 'ROD_TEST',
+    34: 'TEST_REROUTE',
+    9: 'FCA004:RDU_VIA_ALDAN_DMSTR',
+  }),
+  ...cancellations('10012026', {
+    150: 'DFW_VKTRY_PARTIAL',
+    149: 'DFW_EAST_1_SOUTH_FLOW_PARTIAL',
+    145: 'FLORIDA_TO_TEXAS_MODIFIED',
+    120: 'NE_TO_FLORIDA_VIA_Q75_2_PARTIAL_2',
+  }),
+  ...Object.fromEntries(
     Object.entries(FIXTURE_PAGES).map(([url, file]) => [
       url,
       () => htmlResponse(readFixture(file)),
     ]),
-  );
+  ),
+});
 
 const indexPage = (rows: string) =>
   `<html><body><TABLE><tr><th class=caption colspan='5'>ATCSCC ADVISORIES FOR 2026-10-01</th></tr>${rows}</TABLE></body></html>`;
@@ -107,6 +136,18 @@ const descending = (from: number, to: number) =>
 const fetchedUrls = () => harness.calls.map((call) => call.request.url);
 
 describe('input', () => {
+  it('serves cancellation subjects and control exclusions from the index alone', async () => {
+    const date = '2026-10-01';
+    const query = 'REROUTE CANCELLATION';
+    const result = await run({ date, query });
+    expect(numbers(result)).toEqual([150, 149, 145, 120]);
+    expect(structured(result)).toMatchObject({ date, totalCount: 4, appliedQuery: query });
+    expect(structured(result)).not.toHaveProperty('notice');
+    expect(contentText(result)).toContain('ADVZY 150** · DCC · REROUTE CANCELLATION');
+    expect(numbers(await run({ date, query: 'DFW', control_element: 'ORD' }))).toEqual([]);
+    expect(fetchedUrls()).toEqual([ALL_URL]);
+  });
+
   it('finds the November 30 AFP advisory by a mixed-case control element substring', async () => {
     const date = '2026-11-30';
     const page =
@@ -141,12 +182,31 @@ describe('input', () => {
     expect(fetchedUrls()).toEqual([allUrl(date)]);
   });
 
-  it('finds the October 13 FCA005 advisory in details without fetching full text', async () => {
-    const result = await run({ date: '2026-10-13', query: 'fca005' });
-    expect(numbers(result)).toEqual([11]);
-    expect(structured(result)).toMatchObject({ totalCount: 1, appliedQuery: 'fca005' });
+  it('keeps each field and each title line separate and preserves punctuation', async () => {
+    services.dispose();
+    const date = '2026-10-01';
+    const row = indexRow('advn=2&adv_date=10012026', 'DCC', 'ROUTE<BR>JET_A/B<BR>FCA005', '1200');
+    setup({ [ALL_URL]: () => htmlResponse(indexPage(row)) });
+    expect(numbers(await run({ date, query: 'jet_a/b' }))).toEqual([2]);
+    for (const query of ['jet a/b', 'jet_ab', 'DCC ROUTE', 'ROUTE JET', 'A/B FCA005']) {
+      expect(numbers(await run({ date, query }))).toEqual([]);
+    }
+  });
+
+  it('finds FCA005 in the cancellation prefix and original title, reusing both caches', async () => {
+    vi.useFakeTimers();
+    const date = '2026-10-13';
+    const result = await withLadder(() => run({ date, query: 'fca005' }));
+    expect(numbers(result)).toEqual([39, 11]);
+    expect(structured(result)).toMatchObject({ totalCount: 2, appliedQuery: 'fca005' });
+    expect(structured(result)).not.toHaveProperty('partial');
+    expect(contentText(result)).toContain('ADVZY 39** · DCC · REROUTE CANCELLATION');
     expect(contentText(result)).toContain('ADVZY 11');
-    expect(fetchedUrls()).toEqual([allUrl('2026-10-13')]);
+    expect(numbers(await run({ date, query: 'fca005:no_ar', limit: 1 }))).toEqual([39]);
+    expect(fetchedUrls()).toEqual([
+      allUrl(date),
+      ...[43, 42, 41, 40, 39, 35, 34, 9].map((number) => advisoryUrl(number, '10132026')),
+    ]);
   });
   it.each(['', '  ', null])('treats query %j as unset', async (query) => {
     const result = await run({ date: '2026-10-01', query });
@@ -171,6 +231,42 @@ describe('input', () => {
     expect(numbers(past)).toEqual([]);
     expect(contentText(past)).toContain('past the last matching advisory');
   });
+  it.each([
+    ['PURACE', 'PURACÉ'],
+    ['PURACÉ', 'purace'],
+    ['Purace\u0301', 'PURACE'],
+    ['BULLETIN - FUEGO', 'BULLETIN – FUEGO'],
+    ['BULLETIN — FUEGO', 'bulletin \u00a0 −  fuego'],
+    ['“FCA” ‘O’HARE’', "\"FCA\" 'O'HARE'"],
+    ["\"FCA\" 'O'HARE'", '“FCA” ‘O’HARE’'],
+  ])('matches %s against %s in each field without rewriting the result', async (value, query) => {
+    services.dispose();
+    const rows = [
+      indexRow('advn=3&adv_date=10012026', 'DCC', value, '1200'),
+      indexRow('advn=2&adv_date=10012026', 'DCC', `ROUTE<BR>${value}`, '1150'),
+      indexRow('advn=1&adv_date=10012026', value, 'ROUTE', '1140'),
+    ];
+    setup({ [ALL_URL]: () => htmlResponse(indexPage(rows.join(''))) });
+    const result = await run({ date: '2026-10-01', query: `  ${query}  ` });
+    expect(structured(result)).toMatchObject({
+      appliedQuery: query,
+      totalCount: 3,
+      advisories: [{ subject: value }, { details: [value] }, { controlElement: value }],
+    });
+    expect(contentText(result)).toContain(value);
+    expect(contentText(result)).toContain(`**Query:** ${query}`);
+  });
+
+  it.each(['\u0301', ' \u0301 \u0308 '])(
+    'rejects an empty folded query %j before I/O',
+    async (query) => {
+      const result = await run({ date: '2026-10-01', query });
+      expect(harness.calls).toHaveLength(0);
+      expect(errorOf(result).data?.reason).toBe('invalid_arguments');
+      expect(contentText(result)).toContain('query');
+    },
+  );
+
   it('uses a literal query, reports no match on both surfaces, and tolerates missing titles', async () => {
     services.dispose();
     setup({
@@ -191,7 +287,10 @@ describe('input', () => {
     ]);
   });
   it('filters subject text before paging and echoes the trimmed query on both surfaces', async () => {
-    const result = await run({ date: '2026-10-01', query: '  ground stop  ', limit: 1 });
+    vi.useFakeTimers();
+    const result = await withLadder(() =>
+      run({ date: '2026-10-01', query: '  ground stop  ', limit: 1 }),
+    );
     expect(result.isError).toBeFalsy();
     expect(structured(result).appliedQuery).toBe('ground stop');
     expect(structured(result).advisories).toHaveLength(1);
@@ -201,6 +300,29 @@ describe('input', () => {
     expect(contentText(result)).toContain('**Query:** ground stop');
   });
   const parse = (input: Record<string, unknown>) => listAdvisories.input.safeParse(input);
+
+  it.each(['\u0301\u0327', '  \r\n'])(
+    'bounds query normalization CPU for repeated %j',
+    { timeout: 0 },
+    (unit) => {
+      const prepare = (size: number) => {
+        const input = { query: `x${unit.repeat(size / unit.length)}\ny` };
+        return () => parse(input);
+      };
+      const baseline = prepare(5_000);
+      for (const size of [10_000, 20_000, 40_000, 80_000, 160_000, 320_000]) {
+        const probe = prepare(size);
+        let growth = Infinity;
+        for (let round = 0; round < 3; round++) {
+          const small = fastestCpuMicros(baseline, 8, 3);
+          const large = fastestCpuMicros(probe, 1, 3);
+          expect(large).toBeLessThan(size * 0.5);
+          growth = Math.min(growth, large / small);
+        }
+        expect(growth).toBeLessThan(256);
+      }
+    },
+  );
 
   it('defaults limit to 50 and offset to 0, and leaves every filter unset', () => {
     expect(parse({}).data).toEqual({ limit: 50, offset: 0 });
@@ -234,6 +356,10 @@ describe('input', () => {
     ['GS, gdp', ['ground_stop', 'ground_delay_program']],
     ['gs gdp afp', ['ground_stop', 'ground_delay_program', 'airspace_flow_program']],
     ['ground stop, route', ['ground_stop', 'route']],
+    [
+      ',, ground stop , , gdp afp,',
+      ['ground_stop', 'ground_delay_program', 'airspace_flow_program'],
+    ],
     ['ground-delay-program', ['ground_delay_program']],
     [['AFP', 'airspace_flow_program', ' afp '], ['airspace_flow_program']],
     [
@@ -241,7 +367,7 @@ describe('input', () => {
       ['ctop', 'other'],
     ],
     ['', undefined],
-    [',', undefined],
+    [' \t ', undefined],
     [[], undefined],
     [null, undefined],
   ])('reads categories %j as %j', (categories, expected) => {
@@ -257,6 +383,20 @@ describe('input', () => {
   ])('rejects categories with %s', (_label, categories) => {
     expect(parse({ categories }).success).toBe(false);
   });
+
+  it.each([',', ' , , '])(
+    'rejects categories %j before I/O and lists the options',
+    async (categories) => {
+      const result = await run({ date: '2026-10-01', categories });
+      expect(harness.calls).toHaveLength(0);
+      expect(errorOf(result)).toMatchObject({
+        code: JsonRpcErrorCode.InvalidParams,
+        data: { reason: 'invalid_arguments' },
+      });
+      expect(contentText(result)).toContain('categories');
+      for (const category of ADVISORY_CATEGORIES) expect(contentText(result)).toContain(category);
+    },
+  );
 
   it('bounds an oversized category list to a handful of issues', () => {
     const categories = Array.from({ length: 50 }, (_, i) => `bogus_${i}`);
@@ -351,6 +491,539 @@ describe('input', () => {
       expect(contentText(result)).toContain('later than tomorrow');
       expect(harness.calls).toHaveLength(0);
     });
+  });
+});
+
+describe('UTC ranges and reroute cancellations', () => {
+  const date = '2026-12-03';
+  const previous = '2026-12-02';
+  const range = { start_date: previous, end_date: date };
+  const query = 'IAH_DOOBI_SOUTH_PARTIAL';
+  const page = advisoryUrl(39, '12032026');
+  const candidate = indexRow('advn=39&adv_date=12032026', 'DCC', 'REROUTE CANCELLATION', '');
+  const original = indexRow('advn=23&adv_date=12032026', 'DCC', `ROUTE<BR>NAME: ${query}`, '');
+  const empty = () => htmlResponse(readFixture('advisory-index-none.page'));
+  const gone = () => new Response('gone', { status: 404 });
+  const replaceRoutes = (routes: Parameters<typeof setup>[0]) => {
+    services.dispose();
+    setup(routes);
+  };
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-02T23:59:00Z'));
+  });
+
+  it.each([
+    [{ start_date: previous }, 'together'],
+    [{ end_date: date, start_date: '  ' }, 'together'],
+    [{ ...range, date }, 'instead of date'],
+    [{ ...range, start_date: date, end_date: previous }, 'on or before'],
+    [{ ...range, end_date: '2026-12-04' }, 'later than tomorrow'],
+    [{ ...range, start_date: '2026-11-31' }, 'real UTC date'],
+    [{ ...range, start_date: '2026-11-13' }, '20'],
+  ] as const)('rejects %j before a request', async (input, hint) => {
+    const result = await run(input);
+    expect(errorOf(result).data?.reason).toBe('invalid_arguments');
+    expect(contentText(result)).toContain(hint);
+    expect(fetchedUrls()).toEqual([]);
+  });
+
+  it('reads equal endpoints including tomorrow and counts a successfully empty day', async () => {
+    replaceRoutes({ [allUrl(date)]: empty });
+    const result = await run({ date: '', start_date: '12/3/2026', end_date: date });
+    expect(structured(result)).toMatchObject({
+      date,
+      startDate: date,
+      endDate: date,
+      daysRead: [date],
+      daysUnavailable: [],
+      totalCount: 0,
+    });
+    expect(contentText(result)).toContain('Days read:** 2026-12-03');
+    expect(contentText(result)).toContain('Days unavailable:** none');
+    expect(contentText(result)).toContain('lists no ATCSCC advisories');
+  });
+
+  it('combines filtered days before paging and prints even the end date beside its rows', async () => {
+    const url = (day: string) =>
+      notAllUrl(day, '_gStop=on&gDelay=true&_airflow=on&_ctop=on&_route=on&_other=on');
+    const newest = url('2026-11-05');
+    const oldest = url('2026-11-04');
+    const issue = (day: string, ids: number[]) => () =>
+      htmlResponse(
+        indexPage(
+          ids
+            .map((id) =>
+              indexRow(`advn=${id}&adv_date=${day}`, 'SAN/ZLA', 'GROUND DELAY PROGRAM', ''),
+            )
+            .join('') +
+            indexRow(`advn=100&adv_date=${day}`, 'ORD/ZAU', 'GROUND DELAY PROGRAM', '') +
+            indexRow(`advn=99&adv_date=${day}`, 'SAN/ZLA', 'OTHER', ''),
+        ),
+      );
+    replaceRoutes({
+      [newest]: issue('11052026', [26, 27]),
+      [oldest]: issue('11042026', [71, 35, 33]),
+    });
+    const input = {
+      start_date: ' 11/4/2026 ',
+      end_date: '2026-11-05',
+      categories: 'gdp',
+      control_element: 'KSAN',
+      query: 'delay',
+      limit: 2,
+    };
+    const first = await withLadder(() => run(input));
+    expect(structured(first)).toMatchObject({
+      date: '2026-11-05',
+      startDate: '2026-11-04',
+      endDate: '2026-11-05',
+      daysRead: ['2026-11-05', '2026-11-04'],
+      daysUnavailable: [],
+      totalCount: 5,
+      nextOffset: 2,
+      truncated: true,
+      shown: 2,
+      cap: 2,
+    });
+    expect(numbers(first)).toEqual([27, 26]);
+    expect(contentText(first)).toContain('2026-11-04 through 2026-11-05');
+    expect(contentText(first)).toContain('ADVZY 27** · 2026-11-05 · SAN/ZLA');
+    expect(contentText(first)).toContain('**Next offset:** 2');
+    expect(contentText(first)).toContain('**5 total**');
+    const second = await run({ ...input, offset: 2 });
+    expect(numbers(second)).toEqual([71, 35]);
+    expect(contentText(second)).toContain('ADVZY 71** · 2026-11-04 · SAN/ZLA');
+    expect(numbers(await run({ ...input, offset: 4 }))).toEqual([33]);
+    expect(contentText(await run({ ...input, offset: 5 }))).toContain(
+      'past the last matching advisory',
+    );
+    expect(fetchedUrls()).toEqual([newest, oldest]);
+  });
+
+  it('uses the linked date for a plain route name, searches the whole opening statement and excludes remarks', async () => {
+    replaceRoutes({
+      [allUrl(date)]: () => htmlResponse(indexPage(original)),
+      [allUrl(previous)]: () => htmlResponse(indexPage(candidate)),
+      [page]: () =>
+        htmlResponse(
+          `<PRE> \r\n\t${query}   HAS BEEN CANCELLED.\rREMARKS: CANCELS ADVZY 023</PRE>`,
+        ),
+    });
+    const result = await withLadder(() => run({ ...range, query }));
+    expect(numbers(result)).toEqual([23, 39]);
+    expect(contentText(result)).toContain('ADVZY 39** · 2026-12-03 · DCC');
+    expect(numbers(await run({ ...range, query: 'partiál has been cancelled.' }))).toEqual([39]);
+    const negative = await run({ ...range, query: 'CANCELS ADVZY 023' });
+    expect(numbers(negative)).toEqual([]);
+    expect(structured(negative)).not.toHaveProperty('partial');
+    expect(contentText(negative)).toContain('without query or broaden the filters');
+    expect(fetchedUrls()).toEqual([allUrl(date), allUrl(previous), page]);
+  });
+
+  it.each([
+    ['miss', () => htmlResponse('NO Advisory.')],
+    ['missing text', () => htmlResponse('<PRE> </PRE>')],
+    [
+      'other prose',
+      () => htmlResponse(`<PRE>${query} WAS CHANGED\n${query} HAS BEEN CANCELLED.</PRE>`),
+    ],
+    ['remarks', () => htmlResponse(`<PRE>REMARKS: ${query} HAS BEEN CANCELLED.</PRE>`)],
+    ['no name', () => htmlResponse('<PRE>HAS BEEN CANCELLED.</PRE>')],
+    ['404', gone],
+    ['outage', () => new Response('down', { status: 503 })],
+  ] as const)(
+    'qualifies both positive and zero totals when the cancellation is unusable (%s)',
+    async (_label, respond) => {
+      replaceRoutes({
+        [allUrl(date)]: () => htmlResponse(indexPage(candidate + original)),
+        [allUrl(previous)]: empty,
+        [page]: respond,
+      });
+      const partial = await withLadder(() => run({ ...range, query }));
+      expect(numbers(partial)).toEqual([23]);
+      expect(structured(partial)).toMatchObject({
+        daysRead: [date, previous],
+        daysUnavailable: [],
+        partial: true,
+        totalCount: 1,
+      });
+      expect(contentText(partial)).toContain('1 reroute cancellation');
+      const zero = await withLadder(() => run({ date, query: 'CANCELLED.' }));
+      expect(structured(zero)).toMatchObject({ partial: true, totalCount: 0, advisories: [] });
+      expect(structured(zero).notice).toContain('offset 0');
+      expect(contentText(zero)).toContain('Partial');
+      expect(contentText(zero)).not.toContain('No advisories');
+      expect(contentText(zero)).not.toContain('matches query');
+    },
+  );
+
+  it('keeps spaces, quotation marks and dashes searchable in the opening route name', async () => {
+    replaceRoutes({
+      [allUrl(date)]: () => htmlResponse(indexPage(candidate)),
+      [page]: () => htmlResponse('<PRE>“O’HARE” – PURACÉ HAS BEEN CANCELLED.</PRE>'),
+    });
+    const result = await withLadder(() => run({ date, query: '"O\'Hare" - Purace' }));
+    expect(numbers(result)).toEqual([39]);
+    expect(structured(result)).not.toHaveProperty('partial');
+  });
+
+  it('propagates a caller-input failure instead of treating it as an unavailable day', async () => {
+    replaceRoutes({ [allUrl(previous)]: empty });
+    vi.spyOn(getAdvisoryService(), 'listAdvisories').mockRejectedValueOnce(
+      validationError('Invalid request'),
+    );
+    const result = await withLadder(() => run(range));
+    expect(errorOf(result).code).toBe(JsonRpcErrorCode.ValidationError);
+    expect(contentText(result)).toContain('Invalid request');
+  });
+
+  it('preserves paging, gaps, and skipped counts together even on a truncated page', async () => {
+    replaceRoutes({
+      [allUrl(date)]: () => htmlResponse(indexPage(`${candidate}${original}<tr><td>x`)),
+      [allUrl(previous)]: gone,
+    });
+    const first = await withLadder(() => run({ ...range, limit: 1 }));
+    expect(structured(first)).toMatchObject({
+      daysRead: [date],
+      daysUnavailable: [previous],
+      partial: true,
+      nextOffset: 1,
+      truncated: true,
+      totalCount: 2,
+      shown: 1,
+      cap: 1,
+    });
+    const text = contentText(first);
+    expect(text).toContain('Partial');
+    expect(text).toContain('**2 total**');
+    expect(text).toContain('**Next offset:** 1');
+    expect(text).toContain('Days unavailable:** 2026-12-02');
+    expect(text).toContain('1 FAA advisory index row');
+    expect(text).toContain('offset 0');
+    const beyond = await withLadder(() => run({ ...range, offset: 5 }));
+    expect(contentText(beyond)).not.toContain('past the last matching');
+    expect(structured(beyond).notice).toContain('offset 0');
+  });
+
+  it('keeps an empty index when the other day is throttled without inferring an empty range', async () => {
+    replaceRoutes({
+      [allUrl(date)]: empty,
+      [allUrl(previous)]: () =>
+        new Response('slow', { headers: { 'retry-after': '300' }, status: 429 }),
+    });
+    const result = await withLadder(() => run(range));
+    expect(structured(result)).toMatchObject({
+      daysRead: [date],
+      daysUnavailable: [previous],
+      partial: true,
+      totalCount: 0,
+    });
+    expect(contentText(result)).toContain('Partial');
+    expect(contentText(result)).not.toContain('lists no');
+  });
+
+  it('qualifies a filtered miss when rows were skipped even with every index available', async () => {
+    replaceRoutes({
+      [allUrl(date)]: () => htmlResponse(indexPage(`${original}<tr><td>x`)),
+      [allUrl(previous)]: () => htmlResponse(indexPage(`${original}<tr><td>y`)),
+    });
+    const result = await withLadder(() => run({ ...range, query: 'OTHER' }));
+    expect(structured(result)).toMatchObject({ daysUnavailable: [], partial: true, totalCount: 0 });
+    expect(contentText(result)).toContain('2 FAA advisory index rows');
+    expect(contentText(result)).toContain('offset 0');
+    expect(contentText(result)).not.toContain('matches query');
+  });
+
+  it('surfaces a declared failure and recovery if every index fails', async () => {
+    replaceRoutes({ [allUrl(date)]: gone, [allUrl(previous)]: gone });
+    const result = await withLadder(() => run(range));
+    expect(errorOf(result).data?.reason).toBe('advisory_contract_changed');
+    expect(recoveryHint(errorOf(result))).toContain('faa_delays_get_advisory');
+    expect(contentText(result)).toContain('advisory_contract_changed');
+    expect(fetchedUrls()).toEqual([allUrl(date), allUrl(previous)]);
+  });
+
+  const days = descending(20, 1).map((n) => `2026-11-${String(n).padStart(2, '0')}`);
+  const max = { start_date: '2026-11-01', end_date: '2026-11-20' };
+  it('shares a cancellation page with a direct reader and a second search', async () => {
+    replaceRoutes({
+      [allUrl(date)]: () => htmlResponse(indexPage(candidate + original)),
+      ...cancellations('12032026', { 39: query }),
+    });
+    const first = run({ date, query });
+    await vi.advanceTimersByTimeAsync(100);
+    const second = run({ date, query: 'HAS BEEN' });
+    const direct = runToolContract(getAdvisory, { date, advisory_number: 39 });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(numbers(await first)).toEqual([39, 23]);
+    expect(numbers(await second)).toEqual([39]);
+    expect((await direct).structuredContent).toMatchObject({ found: true });
+    expect(fetchedUrls()).toEqual([allUrl(date), page]);
+  });
+
+  it('keeps a host slot for another index when cancellation pages hang', async () => {
+    replaceRoutes({
+      [allUrl(date)]: () => htmlResponse(indexPage(candidate + candidate.replace('39', '38'))),
+      [page]: hangUntilAborted,
+      [advisoryUrl(38, '12032026')]: hangUntilAborted,
+      [allUrl(previous)]: () => htmlResponse(indexPage(original)),
+    });
+    const search = run({ date, query });
+    await vi.advanceTimersByTimeAsync(1_100);
+    const neighbor = run({ date: previous });
+    await vi.advanceTimersByTimeAsync(500);
+    const starts = fetchedUrls();
+    await vi.advanceTimersByTimeAsync(65_000);
+    expect(starts).toEqual([allUrl(date), page, allUrl(previous)]);
+    expect(numbers(await neighbor)).toEqual([23]);
+    expect(structured(await search)).toMatchObject({ partial: true, totalCount: 0 });
+    expect(contentText(await search)).toContain('2 reroute cancellations');
+  });
+
+  it('keeps cached matches and direct reads available while a different search owns the page slot', async () => {
+    const another = candidate.replace('39', '38');
+    replaceRoutes({
+      [allUrl(date)]: () => htmlResponse(indexPage(candidate)),
+      [allUrl(previous)]: () =>
+        htmlResponse(indexPage(another + another.replace('38', '37') + original)),
+      [page]: hangUntilAborted,
+      ...cancellations('12032026', { 38: query, 37: query }),
+    });
+    const first = run({ date, query });
+    await vi.advanceTimersByTimeAsync(600);
+    const get = (advisory_number: number) =>
+      runToolContract(getAdvisory, { date, advisory_number });
+    const direct = get(37);
+    await vi.advanceTimersByTimeAsync(500);
+    expect((await direct).structuredContent).toMatchObject({ found: true });
+    const second = run({ date: previous, query });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(numbers(await second)).toEqual([37, 23]);
+    expect(contentText(await second)).toContain('1 reroute cancellation');
+    expect(fetchedUrls()).not.toContain(advisoryUrl(38, '12032026'));
+    const other = get(38);
+    await vi.advanceTimersByTimeAsync(500);
+    expect((await other).structuredContent).toMatchObject({ found: true });
+    const repeat = await run({ date: previous, query });
+    expect(numbers(repeat)).toEqual([38, 37, 23]);
+    expect(structured(repeat)).not.toHaveProperty('partial');
+    await vi.advanceTimersByTimeAsync(45_000);
+    expect(structured(await first).partial).toBe(true);
+  });
+
+  it.each([false, true])(
+    'resumes after a brief burst unless cancelled (abort: %s)',
+    async (abort) => {
+      const controller = new AbortController();
+      replaceRoutes({
+        [allUrl(previous)]: empty,
+        [allUrl('2026-12-01')]: empty,
+        [allUrl(date)]: () => htmlResponse(indexPage(candidate)),
+        ...cancellations('12032026', { 39: query }),
+      });
+      const burst = Promise.all([run({ date: previous }), run({ date: '2026-12-01' })]);
+      await vi.advanceTimersByTimeAsync(600);
+      await burst;
+      const search = runToolContract(
+        listAdvisories,
+        { date, query },
+        { context: { signal: controller.signal } },
+      );
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(fetchedUrls()).toEqual([allUrl(previous), allUrl('2026-12-01'), allUrl(date)]);
+      if (abort) controller.abort(new Error('cancelled while waiting'));
+      await vi.advanceTimersByTimeAsync(8_000);
+      const result = await search;
+      if (abort) {
+        expect(errorOf(result).code).toBe(JsonRpcErrorCode.RequestCancelled);
+        expect(fetchedUrls()).not.toContain(page);
+      } else {
+        expect(numbers(result)).toEqual([39]);
+        expect(contentText(result)).not.toContain('Partial coverage');
+      }
+    },
+  );
+
+  it('preserves the next cold day after a burst of index reads and two name searches', async () => {
+    const cold = days.slice(0, 12);
+    replaceRoutes({
+      ...fixtureRoutes(),
+      ...Object.fromEntries(cold.map((day) => [allUrl(day), empty])),
+      [allUrl(date)]: () => htmlResponse(indexPage(original)),
+    });
+    const walk = async () => {
+      for (const day of cold.slice(0, 9)) await run({ date: day });
+      await run({ date: '2026-10-01' });
+      const first = await run({ date: '2026-10-01', query: 'FCAXDNE' });
+      for (const day of cold.slice(9)) await run({ date: day });
+      const second = await run({ date: '2026-10-13', query: 'FCA005' });
+      return { first, second, last: await run({ date }) };
+    };
+    const { first, second, last } = await withLadder(walk);
+    expect(last.structuredContent).toMatchObject({ totalCount: 1 });
+    expect(contentText(last)).toContain('ADVZY 23');
+    expect(structured(first)).toMatchObject({ partial: true, totalCount: 0 });
+    expect(contentText(first)).toContain('4 reroute cancellations');
+    expect(numbers(second)).toEqual([11]);
+    expect(contentText(second)).toContain('8 reroute cancellations');
+    expect(fetchedUrls().every((url) => url.startsWith(INDEX))).toBe(true);
+  });
+
+  it.each([false, true])(
+    'preserves two windows of independent cold indexes (429: %s)',
+    async (throttle) => {
+      const dates = [...days, ...days.map((day) => day.replace('-11-', '-10-'))];
+      const routes: Record<string, Responder> = {};
+      let retried = false;
+      for (const [i, day] of dates.entries()) {
+        const linked = `${day.slice(5).replace('-', '')}2026`;
+        routes[allUrl(day)] = () => {
+          if (throttle && i === 5 && !retried) {
+            retried = true;
+            return new Response('slow', { headers: { 'retry-after': '1' }, status: 429 });
+          }
+          return htmlResponse(indexPage((candidate + original).replaceAll('12032026', linked)));
+        };
+        Object.assign(routes, cancellations(linked, { 39: query }));
+      }
+      replaceRoutes(routes);
+      let seed = 73;
+      const pending = dates.map((day, i) => {
+        seed = (seed * 16807) % 2147483647;
+        return new Promise<Awaited<ReturnType<typeof run>>>((resolve) => {
+          setTimeout(() => resolve(run({ date: day, query })), i * 3_000 + (seed % 100));
+        });
+      });
+      await vi.advanceTimersByTimeAsync(170_000);
+      const results = await Promise.all(pending);
+      expect(retried).toBe(throttle);
+      expect(results.filter((r) => r.isError)).toHaveLength(0);
+      expect(results[0]?.structuredContent).toMatchObject({ totalCount: 2 });
+      const incomplete = results.findIndex((r) => structured(r).partial);
+      expect(incomplete).toBeGreaterThan(0);
+      for (const result of results) {
+        if (structured(result).partial) {
+          expect(numbers(result)).toEqual([23]);
+          expect(contentText(result)).toContain('1 reroute cancellation');
+          expect(contentText(result)).toContain('Partial coverage');
+        } else {
+          expect(numbers(result)).toEqual([39, 23]);
+        }
+      }
+      const retry = await withLadder(() => run({ date: dates[incomplete], query }));
+      expect(numbers(retry)).toEqual([39, 23]);
+      expect(structured(retry)).not.toHaveProperty('partial');
+      expect(contentText(retry)).not.toContain('Partial coverage');
+    },
+  );
+
+  it('spends the default pacer window on all 20 indexes first, then uses cached indexes to finish', async () => {
+    replaceRoutes(
+      Object.fromEntries(
+        days.flatMap((day) => {
+          const linked = `11${day.slice(-2)}2026`;
+          return [
+            [allUrl(day), () => htmlResponse(indexPage(candidate.replace('12032026', linked)))],
+            [
+              advisoryUrl(39, linked),
+              () => htmlResponse(`<PRE>${query} HAS BEEN CANCELLED.</PRE>`),
+            ],
+          ];
+        }),
+      ),
+    );
+    const result = await withLadder(() => run({ ...max, query }));
+    expect(fetchedUrls()).toEqual(days.map(allUrl));
+    expect(structured(result)).toMatchObject({
+      partial: true,
+      daysRead: days,
+      daysUnavailable: [],
+      totalCount: 0,
+    });
+    expect(contentText(result)).toContain('20 reroute cancellations');
+    const retry = await withLadder(() => run({ ...max, query, limit: 1000 }));
+    expect(structured(retry)).not.toHaveProperty('partial');
+    expect(structured(retry).advisories.map((row) => row.date)).toEqual(days);
+    expect(harness.calls).toHaveLength(40);
+  });
+
+  it('stops a slow range within the shared budget and retains its successful day', async () => {
+    replaceRoutes(
+      Object.fromEntries(days.map((day, i) => [allUrl(day), i === 0 ? empty : hangUntilAborted])),
+    );
+    const seen = vi.spyOn(getAdvisoryService(), 'listAdvisories');
+    const completed = vi.fn();
+    const pending = run(max).then(completed);
+    await vi.advanceTimersByTimeAsync(45_001);
+    expect(completed).toHaveBeenCalledWith(
+      expect.objectContaining({
+        structuredContent: expect.objectContaining({
+          daysRead: ['2026-11-20'],
+          daysUnavailable: days.slice(1),
+          partial: true,
+        }),
+      }),
+    );
+    expect(seen.mock.calls.length).toBeLessThan(10);
+    await vi.advanceTimersByTimeAsync(20_000);
+    await pending;
+  });
+
+  it('includes cancellation page retries in the same budget as slow indexes', async () => {
+    const routes = Object.fromEntries(
+      descending(10, 1).map((id) => [advisoryUrl(id, '12032026'), hangUntilAborted]),
+    );
+    const rows = descending(10, 1)
+      .map((id) => candidate.replace('advn=39', `advn=${id}`))
+      .join('');
+    replaceRoutes({
+      ...routes,
+      [allUrl(date)]: () => htmlResponse(indexPage(original + rows)),
+      [allUrl(previous)]: hangUntilAborted,
+    });
+    const completed = vi.fn();
+    const pending = run({ ...range, query }).then(completed);
+    await vi.advanceTimersByTimeAsync(45_001);
+    expect(completed).toHaveBeenCalledWith(
+      expect.objectContaining({
+        structuredContent: expect.objectContaining({
+          daysRead: [date],
+          daysUnavailable: [previous],
+          partial: true,
+          totalCount: 1,
+          notice: expect.stringContaining('10 reroute cancellations'),
+        }),
+      }),
+    );
+    expect(fetchedUrls()).toContain(advisoryUrl(10, '12032026'));
+    expect(fetchedUrls()).not.toContain(advisoryUrl(1, '12032026'));
+    await vi.advanceTimersByTimeAsync(20_000);
+    await pending;
+  });
+
+  it.each(['index', 'detail'])('propagates caller abort during a pending %s', async (phase) => {
+    const controller = new AbortController();
+    const cancel = () => {
+      controller.abort(new Error('client cancelled'));
+      return htmlResponse('<PRE>ABORTED</PRE>');
+    };
+    replaceRoutes({
+      [allUrl(date)]: phase === 'index' ? cancel : () => htmlResponse(indexPage(candidate)),
+      [allUrl(previous)]: empty,
+      [page]: cancel,
+    });
+    const result = await withLadder(() =>
+      runToolContract(
+        listAdvisories,
+        { ...range, query },
+        { context: { signal: controller.signal } },
+      ),
+    );
+    expect(errorOf(result).code).toBe(JsonRpcErrorCode.RequestCancelled);
+    expect(contentText(result)).toContain('client cancelled');
+    expect(fetchedUrls().includes(page)).toBe(phase === 'detail');
   });
 });
 
@@ -492,11 +1165,12 @@ describe('the 2026-10-01 index', () => {
   });
 
   it('keeps a settled nonempty index cached even when a local query matches no rows', async () => {
+    vi.useFakeTimers();
     const clock = createClock('2026-10-02T01:01:00Z');
     services.dispose();
     services = installServices({ fetch: harness.fetch, now: clock.now });
 
-    const empty = await run({ date: '2026-10-01', query: 'FCAXDNE' });
+    const empty = await withLadder(() => run({ date: '2026-10-01', query: 'FCAXDNE' }));
     expect(structured(empty)).toMatchObject({ advisories: [], totalCount: 0 });
     expect(contentText(empty)).toContain('No advisories on this page.');
     clock.advance(6 * 60 * 60_000 - 1);
@@ -504,11 +1178,15 @@ describe('the 2026-10-01 index', () => {
       totalCount: 154,
       nextOffset: 1,
     });
-    expect(fetchedUrls()).toEqual([ALL_URL]);
+    const reads = [
+      ALL_URL,
+      ...[150, 149, 145, 120].map((number) => advisoryUrl(number, '10012026')),
+    ];
+    expect(fetchedUrls()).toEqual(reads);
 
     clock.advance(1);
     await run({ date: '2026-10-01', limit: 1 });
-    expect(fetchedUrls()).toEqual([ALL_URL, ALL_URL]);
+    expect(fetchedUrls()).toEqual([...reads, ALL_URL]);
   });
 });
 

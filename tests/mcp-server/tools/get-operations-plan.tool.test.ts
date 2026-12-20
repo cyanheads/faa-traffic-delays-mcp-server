@@ -368,6 +368,38 @@ describe('plan', () => {
     expect(description).not.toContain('covers the UTC day of its advisory');
   });
 
+  it('renders separate qualified clocks for terminal and en-route programs', async () => {
+    services.dispose();
+    setup({
+      'operations-plan': {
+        terminalPlanned: [{ time: 'UNTIL 0000', event: '-SEA GROUND STOP PROBABLE' }],
+        enRoutePlanned: [{ time: 'AFTER 0200', event: '-GA TO BCT AREA ROUTES EXPECTED' }],
+      },
+    });
+    const result = await run();
+    expect(structured(result).terminalPlanned).toEqual([
+      {
+        airports: ['SEA'],
+        likelihood: 'probable',
+        text: 'SEA GROUND STOP PROBABLE',
+        timeQualifier: 'until',
+        timeUtc: '0000',
+      },
+    ]);
+    expect(structured(result).enRoutePlanned).toEqual([
+      {
+        likelihood: 'expected',
+        text: 'GA TO BCT AREA ROUTES EXPECTED',
+        timeQualifier: 'after',
+        timeUtc: '0200',
+      },
+    ]);
+    const text = contentText(result);
+    expect(text).toContain('until 0000 UTC · probable · airports: SEA');
+    expect(text).toContain('after 0200 UTC · expected');
+    expect(text).toContain('GA TO BCT AREA ROUTES EXPECTED');
+  });
+
   it('keeps an item that states no time or likelihood', async () => {
     services.dispose();
     setup({
@@ -426,6 +458,7 @@ describe('plan advisory send time', () => {
       'has no readable signature',
     ],
     ['an unavailable service', () => new Response('down', { status: 503 }), 'could not be read'],
+    ['a placeholder page', () => htmlResponse('<PRE>No message.</PRE>'), 'could not be read'],
     ['a changed path', () => new Response('gone', { status: 404 }), 'could not be read'],
   ])('keeps the plan and announcements with %s', async (_label, respond, notice) => {
     vi.useFakeTimers();

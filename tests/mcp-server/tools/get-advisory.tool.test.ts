@@ -421,6 +421,12 @@ describe('declared service errors', () => {
   const cases = [
     {
       code: JsonRpcErrorCode.ServiceUnavailable,
+      label: 'a titled placeholder page',
+      reason: 'advisory_service_unavailable',
+      respond: () => htmlResponse(advisoryPage('No message.')),
+    },
+    {
+      code: JsonRpcErrorCode.ServiceUnavailable,
       label: 'HTTP 503',
       reason: 'advisory_service_unavailable',
       respond: () => new Response('down', { status: 503 }),
@@ -470,6 +476,7 @@ describe('declared service errors', () => {
     const declared = getAdvisory.errors?.find((entry) => entry.reason === reason);
     expect(recoveryHint(error)).toBe(declared?.recovery);
     expect(contentText(result)).toContain(`reason ${reason}`);
+    expect(contentText(result)).toContain(declared?.recovery);
   });
 
   it('exposes the server-built url on advisory_contract_changed', async () => {

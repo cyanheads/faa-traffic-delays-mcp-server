@@ -26,7 +26,7 @@ function stripAdvzy(value: unknown): unknown {
 export const getAdvisory = tool('faa_delays_get_advisory', {
   title: 'Get ATCSCC Advisory',
   description:
-    "Get the full text of one ATCSCC advisory by its number and UTC date. faa_delays_list_advisories lists the advisories issued on a date with their numbers, and the advisory reference that faa_delays_list_active_events and faa_delays_get_airport_status return on program rows and faa_delays_get_operations_plan returns for the plan names one directly. Advisory text carries what the status feed omits: program rate by hour, delay assignment mode, scope, comments, and the operations plan's active constraints and runway closures. Advisory numbers restart at 1 each UTC day, and older advisories remain available.",
+    "Get the full text of one ATCSCC advisory by its number and UTC date. Use the number and date from the same faa_delays_list_advisories row for a single date or a range. The advisory reference that faa_delays_list_active_events and faa_delays_get_airport_status return on program rows and faa_delays_get_operations_plan returns for the plan names one directly. Advisory text carries what the status feed omits: program rate by hour, delay assignment mode, scope, comments, and the operations plan's active constraints and runway closures. Advisory numbers restart at 1 each UTC day, and older advisories remain available.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     advisory_number: z
@@ -102,9 +102,9 @@ export const getAdvisory = tool('faa_delays_get_advisory', {
     {
       reason: 'advisory_service_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'FAA advisories database unreachable, 5xx, an attempt timeout, or an error page, after retries',
+      when: 'FAA advisories database unreachable, 5xx, an attempt timeout, an error page, or placeholder text after retries',
       recovery:
-        'The FAA advisories database is temporarily unreachable; call faa_delays_get_advisory again in about a minute.',
+        'The FAA advisory is temporarily unavailable. Call faa_delays_get_advisory again in about a minute.',
       retryable: true,
       thrownBy: 'service',
     },

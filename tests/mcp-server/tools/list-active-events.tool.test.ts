@@ -106,7 +106,6 @@ describe('event_types input', () => {
   it.each([
     ['a blank string', ''],
     ['whitespace', '   '],
-    ['a string of only commas', ' , ,'],
     ['an empty array', []],
     ['null', null],
     ['undefined', undefined],
@@ -133,6 +132,7 @@ describe('event_types input', () => {
     ['departure delay', ['departure_delay']],
     ['Ground Stop,gdp afp', ['ground_stop', 'ground_delay_program', 'airspace_flow_program']],
     ['gs gdp', ['ground_stop', 'ground_delay_program']],
+    [', , gs , , departure delay,,', ['ground_stop', 'departure_delay']],
   ])('normalizes %j', (input, expected) => {
     const parsed = listActiveEvents.input.safeParse({ event_types: input });
     expect(parsed.success && parsed.data.event_types).toEqual(expected);
@@ -144,12 +144,17 @@ describe('event_types input', () => {
     expect(locations(result)).toEqual(['departure_delay:ORD', 'arrival_delay:BOS']);
   });
 
-  it('rejects an unknown type through the wire with the options in the hint', async () => {
-    const result = await run({ event_types: 'runway_fire' });
-    expect(errorOf(result).code).toBe(JsonRpcErrorCode.InvalidParams);
-    expect(errorOf(result).data?.reason).toBe('invalid_arguments');
-    expect(contentText(result)).toContain('event_types');
-  });
+  it.each(['runway_fire', ' , ,', ',,,'])(
+    'rejects event_types %j before I/O with the options in the hint',
+    async (event_types) => {
+      const result = await run({ event_types });
+      expect(harness.calls).toHaveLength(0);
+      expect(errorOf(result).code).toBe(JsonRpcErrorCode.InvalidParams);
+      expect(errorOf(result).data?.reason).toBe('invalid_arguments');
+      expect(contentText(result)).toContain('event_types');
+      for (const type of EVENT_TYPES) expect(contentText(result)).toContain(type);
+    },
+  );
 
   it('rejects a non-string, non-array value', async () => {
     expect(listActiveEvents.input.safeParse({ event_types: 7 }).success).toBe(false);

@@ -24,6 +24,21 @@ function gatedLoader<T>(value: T, ttlMs = 1_000) {
 }
 
 describe('TtlCache', () => {
+  it('joins a load or serves a fresh hit without starting or refreshing one', async () => {
+    const clock = createClock();
+    const cache = new TtlCache(clock.now);
+    const { load, release } = gatedLoader('shared');
+    expect(cache.getExisting('k', live())).toBeUndefined();
+    const first = cache.get('k', load, live());
+    const second = cache.getExisting('k', live());
+    release();
+    await expect(Promise.all([first, second])).resolves.toEqual(['shared', 'shared']);
+    await expect(cache.getExisting('k', live())).resolves.toBe('shared');
+    clock.advance(1_000);
+    expect(cache.getExisting('k', live())).toBeUndefined();
+    expect(load).toHaveBeenCalledTimes(1);
+  });
+
   it('serves a fresh entry without loading again', async () => {
     const clock = createClock();
     const cache = new TtlCache(clock.now);

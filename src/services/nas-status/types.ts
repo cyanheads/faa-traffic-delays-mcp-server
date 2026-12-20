@@ -105,13 +105,7 @@ export interface AirportEvents {
 }
 
 export type ConstrainedAreaType =
-  | 'airport'
-  | 'artcc'
-  | 'sector'
-  | 'tracon'
-  | 'special_use_airspace'
-  | 'fix'
-  | 'fca';
+  'airport' | 'artcc' | 'sector' | 'tracon' | 'special_use_airspace' | 'fix' | 'fca';
 
 /** One `/api/enroute-events` row: an Airspace Flow Program (shape inferred from the dashboard). */
 export interface AirspaceFlowProgram {

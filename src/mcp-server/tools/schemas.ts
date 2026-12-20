@@ -70,7 +70,7 @@ export const PlannedItemSchema = z
       .enum(['after', 'until', 'by', 'between'])
       .optional()
       .describe(
-        'How the planned time bounds the item, parsed from the start of the text; for between, timeUtc is the start of the window and its end stays in text.',
+        'How the planned time bounds the item, from the FAA time field or the start of the event text. For between, timeUtc is the start of the window and any end in the event stays in text.',
       ),
     timeUtc: z
       .string()

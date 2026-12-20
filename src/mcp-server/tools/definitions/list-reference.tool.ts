@@ -306,7 +306,7 @@ const IDENTIFIER_FORMATS: { example: string; format: string; identifier: string 
   {
     identifier: 'Advisory reference',
     format:
-      'Advisory number plus UTC date (YYYY-MM-DD); numbers restart at 1 each UTC day. faa_delays_list_advisories is the per-date index of every advisory number issued that day. Pass number as advisory_number and date as date to faa_delays_get_advisory.',
+      'Advisory number plus UTC date (YYYY-MM-DD). Numbers restart at 1 each UTC day. In faa_delays_list_advisories the top-level date gives the range end. From each row, pass number as advisory_number and date as date to faa_delays_get_advisory.',
     example: '{ number: 17, date: "2026-07-15" }',
   },
   {

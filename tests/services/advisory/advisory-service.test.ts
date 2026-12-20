@@ -502,6 +502,16 @@ describe('parseAdvisoryPage', () => {
     });
   });
 
+  it.each(['No message.\nNEXT PLANNING WEBINAR', 'COMMENTS: No message.', 'No messages'])(
+    'preserves issued text containing %j',
+    (text) => {
+      expect(parseAdvisoryPage(page(undefined, text), URL_UNDER_TEST, ADVISORY_DATE)).toEqual({
+        found: true,
+        text,
+      });
+    },
+  );
+
   it('reads the miss page as found: false with nothing else', () => {
     expect(
       parseAdvisoryPage(readFixture('advisory-miss.page'), URL_UNDER_TEST, ADVISORY_DATE),
@@ -544,6 +554,21 @@ describe('parseAdvisoryPage', () => {
         return;
       }
       throw new Error('Expected advisory_service_unavailable.');
+    },
+  );
+
+  it.each(['No message.', 'NO MESSAGE', '  nO&nbsp;&#9;\n  MesSaGe&#46;&nbsp;'])(
+    'rejects a decoded placeholder %j even without a title',
+    (text) => {
+      expect(() => parseAdvisoryPage(page(undefined, text), URL_UNDER_TEST, ADVISORY_DATE)).toThrow(
+        expect.objectContaining({
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          data: expect.objectContaining({
+            reason: 'advisory_service_unavailable',
+            url: URL_UNDER_TEST,
+          }),
+        }),
+      );
     },
   );
 
@@ -1244,6 +1269,43 @@ describe('AdvisoryService', () => {
       subject: 'CDM GROUND DELAY PROGRAM',
     });
     expect(harness.calls).toHaveLength(2);
+  });
+
+  it('retries placeholders and caches only the recovered advisory', async () => {
+    vi.useFakeTimers();
+    const title = 'ATCSCC ADVZY 003 DCC 09/30/2026 OPERATIONS PLAN';
+    let requests = 0;
+    const { clock, harness } = makeService({
+      [URL_UNDER_TEST]: () =>
+        htmlResponse(page(title, ++requests < 3 ? ' No message. ' : 'EVENT TIME: 30/0000')),
+    });
+    const get = () => service.getAdvisory(3, ADVISORY_DATE, createMockContext());
+    expect(await settle(get())).toMatchObject({
+      value: { found: true, text: 'EVENT TIME: 30/0000' },
+    });
+    expect(harness.calls).toHaveLength(3);
+    clock.advance(6 * 60 * 60_000 - 1);
+    await expect(get()).resolves.toMatchObject({ text: 'EVENT TIME: 30/0000' });
+    expect(harness.calls).toHaveLength(3);
+  });
+
+  it('lets the next call retry immediately after placeholder exhaustion', async () => {
+    vi.useFakeTimers();
+    let text = 'No message.';
+    const { harness } = makeService({ [URL_UNDER_TEST]: () => htmlResponse(page('PLAN', text)) });
+    const get = () => service.getAdvisory(3, ADVISORY_DATE, createMockContext());
+    expect(await settle(get())).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.ServiceUnavailable,
+        data: { reason: 'advisory_service_unavailable', url: URL_UNDER_TEST },
+      },
+    });
+    expect(harness.calls).toHaveLength(3);
+    text = 'EVENT TIME: 30/0000';
+    expect(await settle(get())).toMatchObject({
+      value: { found: true, text: 'EVENT TIME: 30/0000' },
+    });
+    expect(harness.calls).toHaveLength(4);
   });
 
   it('keys the cache by date and number', async () => {

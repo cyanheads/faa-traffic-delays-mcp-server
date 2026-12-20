@@ -25,7 +25,8 @@ import {
 } from '@cyanheads/mcp-ts-core/utils';
 
 const ATTEMPT_TIMEOUT_MS = 8_000;
-const MAX_QUEUE_WAIT_MS = 10_000;
+/** How long an attempt can wait for a start on its host's pacer. */
+export const MAX_QUEUE_WAIT_MS = 10_000;
 const RETRY_DEADLINE_MS = 20_000;
 
 /**

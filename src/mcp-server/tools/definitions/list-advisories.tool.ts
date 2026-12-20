@@ -1,5 +1,5 @@
 /**
- * @fileoverview faa_delays_list_advisories — the ATCSCC advisories issued on one UTC date, newest
+ * @fileoverview faa_delays_list_advisories — the ATCSCC advisories issued over UTC dates, newest
  * first, from the advisories database's per-date index: number, control element, subject, further
  * title lines, and send time per row. Categories narrow the index the FAA returns; a control
  * element or a text query filters it here, and limit and offset page the result. Each row's
@@ -10,87 +10,31 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { ADVISORY_CATEGORIES, type AdvisoryCategory } from '@/services/advisory/advisory-ref.js';
-import { getAdvisoryService } from '@/services/advisory/advisory-service.js';
 import { resolveAirportCode } from '@/services/airport-directory/airport-directory.js';
 import { AdvisoryDateSchema, normalizeDate } from '../advisory-date.js';
+import { foldQuery, searchAdvisories } from '../advisory-search.js';
 import { blockquote, inline, normalizeInline } from '../format-helpers.js';
+import { normalizeFilter } from '../normalize-filter.js';
 
 const AdvisoryCategorySchema = z
   .enum(ADVISORY_CATEGORIES)
   .describe('ATCSCC advisory index category.');
 
-const CATEGORY_ALIASES: ReadonlyMap<string, AdvisoryCategory> = new Map<string, AdvisoryCategory>([
-  ['afp', 'airspace_flow_program'],
-  ['gdp', 'ground_delay_program'],
-  ['gs', 'ground_stop'],
-]);
+const DAY_MS = 86_400_000;
+const MAX_DAYS = 20;
 
-/** Trimmed, lowercased, `-`/space → `_`, and the gs/gdp/afp aliases expanded. */
-function normalizeCategory(item: string): string {
-  const normalized = item
-    .trim()
-    .toLowerCase()
-    .replace(/[\s-]+/g, '_');
-  return CATEGORY_ALIASES.get(normalized) ?? normalized;
-}
-
-/**
- * Drops duplicates, then cuts to one past the category count. A distinct list longer than the
- * category count names an invalid category within that many entries, so the cut never changes
- * whether it validates, and an oversized list fails with a handful of issues rather than one per
- * value sent.
- */
-const distinctBounded = (values: unknown[]): unknown[] =>
-  [...new Set(values)].slice(0, ADVISORY_CATEGORIES.length + 1);
-
-/**
- * Splits on commas first: a piece naming one category stays whole (`ground stop`), and any other
- * piece splits on whitespace (`gs gdp`). Every value comes back normalized.
- */
-function splitCategories(value: string): string[] {
-  return value.split(',').flatMap((piece) => {
-    const whole = normalizeCategory(piece);
-    return AdvisoryCategorySchema.safeParse(whole).success
-      ? [whole]
-      : piece.split(/\s+/).filter(Boolean).map(normalizeCategory);
-  });
-}
-
-/**
- * A string naming no categories (blank, or only commas) or an empty array → unset; a string is
- * split into categories; each value is normalized, then the list is deduped and bounded. Anything
- * else reaches the enum and fails with its options listed.
- */
-function normalizeCategories(value: unknown): unknown {
-  if (value === undefined || value === null) return;
-  if (typeof value === 'string') {
-    const categories = splitCategories(value);
-    return categories.length > 0 ? distinctBounded(categories) : undefined;
-  }
-  if (!Array.isArray(value)) return value;
-  if (value.length === 0) return;
-  return distinctBounded(
-    value.map((item) => (typeof item === 'string' ? normalizeCategory(item) : item)),
-  );
-}
-
-/** A blank or null date means today; anything else is normalized for the date schema. */
+/** Blank form fields leave the date unset. */
 function normalizeOptionalDate(value: unknown): unknown {
   const normalized = normalizeDate(value);
   return normalized === '' || normalized === null ? undefined : normalized;
 }
 
+const OptionalDate = z.preprocess(normalizeOptionalDate, AdvisoryDateSchema.optional());
+
 /** Trimmed and uppercased; a blank or null value is unset. */
 function normalizeControlElement(value: unknown): unknown {
   if (value === null) return;
   return typeof value === 'string' ? value.trim().toUpperCase() || undefined : value;
-}
-
-/** Whether a control element is `code` whole, or holds it as a `/`- or space-separated part. */
-function hasControlElement(controlElement: string | undefined, code: string): boolean {
-  if (!controlElement) return false;
-  const element = controlElement.toUpperCase();
-  return element === code || element.split(/[\s/]+/).includes(code);
 }
 
 const AdvisoryRowSchema = z
@@ -129,58 +73,106 @@ const AdvisoryRowSchema = z
 export const listAdvisories = tool('faa_delays_list_advisories', {
   title: 'List ATCSCC Advisories',
   description:
-    "List the ATCSCC advisories issued on one UTC date, newest first, from the FAA advisories database's per-date index: ground stops and delay programs as issued, proposed, revised, and canceled, required reroutes, flow constrained areas, operations plans, and CDM compression advisories, including those no longer active and those on past dates, which the NAS Status feed does not carry. Each row gives the advisory number, control element, subject, any further title lines (a reroute's name, constrained area, and valid period), and send time; its number and date open the full text with faa_delays_get_advisory. Narrow by categories, control_element (an airport, its ICAO code, an ARTCC, or DCC for national advisories), or query (literal case-insensitive text in the control element, subject, or details, such as an AFP or FCA name); filters combine before limit and offset paging.",
+    'List ATCSCC advisories for one UTC date (default today) or up to 20 consecutive UTC dates, newest first. Includes ground stops and ground delay programs as proposed, issued, revised or canceled, required reroutes, flow constrained areas, operations plans and CDM compression advisories, including past dates absent from NAS Status. Each row gives the number, control element, subject, any further title lines and send time. Pass its number and date to faa_delays_get_advisory for the full text. Combine categories, control_element and query before limit and offset paging across dates. Query searches index fields and the first nonblank line of reroute cancellations. Partial totals count only known matches. Restart at offset 0 if coverage changes.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
-  input: z.object({
-    date: z
-      .preprocess(normalizeOptionalDate, AdvisoryDateSchema.optional())
-      .describe(
-        'UTC date to list, YYYY-MM-DD; MM/DD/YYYY and M/D/YYYY are also accepted. Omit for today (UTC). No later than tomorrow (UTC); past dates remain available.',
+  input: z
+    .object({
+      date: OptionalDate.describe(
+        'Single UTC date, YYYY-MM-DD, MM/DD/YYYY or M/D/YYYY, no later than tomorrow. Omit all dates for today.',
       ),
-    categories: z
-      .preprocess(normalizeCategories, z.array(AdvisoryCategorySchema).optional())
-      .describe(
-        'Only advisories the FAA files under these categories: ground_stop, ground_delay_program, airspace_flow_program, ctop, route, other (flow constrained areas and operations plans file under other). Also accepts gs, gdp, afp, spelled-out names such as "ground stop", and a comma-separated string; case-insensitive. Omit for every advisory, including CDM compression advisories, which the FAA files under no category.',
+      start_date: OptionalDate.describe(
+        'First UTC date inclusive, in the same formats as date. Supply with end_date instead of date for up to 20 days.',
       ),
-    control_element: z
-      .preprocess(normalizeControlElement, z.string().max(64).optional())
-      .describe(
-        'Only advisories whose control element is this facility or lists it as a part: an airport by FAA identifier (ORD) or ICAO code (KORD), an ARTCC (ZAU), a pair (ORD/ZAU or KORD/ZAU), or DCC for national advisories such as reroutes and the operations plan. Case-insensitive. Airports named only in a subject or details do not match.',
+      end_date: OptionalDate.describe(
+        'Last UTC date inclusive, in the same formats as date, no later than tomorrow. Requires start_date.',
       ),
-    query: z
-      .preprocess(
-        (value) =>
-          value === null
-            ? undefined
-            : typeof value === 'string'
-              ? value.trim() || undefined
-              : value,
-        z.string().optional(),
-      )
-      .describe(
-        'Literal case-insensitive substring of the control element, subject, or any details line, such as FCAP93 or FCA005; combined with categories and control_element before paging. Omit to disable text filtering.',
-      ),
-    limit: z
-      .number()
-      .int()
-      .min(1)
-      .default(50)
-      .describe(
-        'Advisories per page (default 50). A UTC date lists at most 999 advisories, so 999 returns any date whole.',
-      ),
-    offset: z
-      .number()
-      .int()
-      .min(0)
-      .default(0)
-      .describe('Matching advisories to skip, for paging: nextOffset from the previous page.'),
-  }),
+      categories: z
+        .preprocess(
+          (value) => normalizeFilter(value, ADVISORY_CATEGORIES),
+          z.array(AdvisoryCategorySchema).optional(),
+        )
+        .describe(
+          'Only advisories the FAA files under these categories: ground_stop, ground_delay_program, airspace_flow_program, ctop, route, other (flow constrained areas and operations plans file under other). Also accepts gs, gdp, afp, spelled-out names such as "ground stop", and a comma-separated string; case-insensitive. Omit for every advisory, including CDM compression advisories, which the FAA files under no category.',
+        ),
+      control_element: z
+        .preprocess(normalizeControlElement, z.string().max(64).optional())
+        .describe(
+          'Only advisories whose control element is this facility or lists it as a part: an airport by FAA identifier (ORD) or ICAO code (KORD), an ARTCC (ZAU), a pair (ORD/ZAU or KORD/ZAU), or DCC for national advisories such as reroutes and the operations plan. Case-insensitive. Airports named only in a subject or details do not match.',
+        ),
+      query: z
+        .preprocess(
+          (value) =>
+            value === null
+              ? undefined
+              : typeof value === 'string'
+                ? value.trim() || undefined
+                : value,
+          z
+            .string()
+            .refine(
+              (value) => foldQuery(value).length > 0,
+              'Include at least one character other than whitespace and combining marks.',
+            )
+            .optional(),
+        )
+        .describe(
+          'Literal substring of the control element, subject, any details line, or the first nonblank cancellation line of a REROUTE CANCELLATION (including the route name or FCA prefix). Excludes later remarks. Ignores case and diacritics, treats curly and straight quotes alike, maps en dashes, em dashes and minus signs to hyphens, and collapses whitespace. Omit to disable text filtering.',
+        ),
+      limit: z
+        .number()
+        .int()
+        .min(1)
+        .default(50)
+        .describe(
+          'Advisories per page (default 50). A UTC date lists at most 999 advisories, so 999 returns any date whole.',
+        ),
+      offset: z
+        .number()
+        .int()
+        .min(0)
+        .default(0)
+        .describe('Matching advisories to skip, for paging: nextOffset from the previous page.'),
+    })
+    .superRefine(({ date, start_date, end_date }, ctx) => {
+      if (!start_date && !end_date) return;
+      if (!start_date || !end_date || date) {
+        ctx.addIssue({
+          code: 'custom',
+          message: 'Supply start_date and end_date together instead of date.',
+        });
+      } else if (start_date > end_date) {
+        ctx.addIssue({ code: 'custom', message: 'start_date must be on or before end_date.' });
+      } else if (Date.parse(end_date) - Date.parse(start_date) >= MAX_DAYS * DAY_MS) {
+        ctx.addIssue({
+          code: 'custom',
+          message: `Request at most ${MAX_DAYS} UTC dates, counting both endpoints.`,
+        });
+      }
+    }),
   output: z.object({
-    date: z.string().describe('The UTC date read, YYYY-MM-DD; today (UTC) when date was omitted.'),
+    date: z
+      .string()
+      .describe('Requested UTC date or range end, YYYY-MM-DD. Defaults to today UTC.'),
+    startDate: z.string().optional().describe('First requested UTC date, YYYY-MM-DD, for ranges.'),
+    endDate: z.string().optional().describe('Last requested UTC date, YYYY-MM-DD, for ranges.'),
+    daysRead: z
+      .array(z.string())
+      .optional()
+      .describe('Range dates with a readable index, including empty indexes, newest first.'),
+    daysUnavailable: z
+      .array(z.string())
+      .optional()
+      .describe('Range dates whose index was unavailable, newest first.'),
+    partial: z
+      .boolean()
+      .optional()
+      .describe(
+        'True when missing indexes, skipped rows or unresolved cancellations make the total incomplete.',
+      ),
     advisories: z
       .array(AdvisoryRowSchema)
       .describe(
-        'Advisories issued on date that match categories, control_element, and query, newest first: up to limit of them, starting at offset.',
+        'Advisories matching the filters across the requested dates, newest first, up to limit starting at offset.',
       ),
     nextOffset: z
       .number()
@@ -193,14 +185,12 @@ export const listAdvisories = tool('faa_delays_list_advisories', {
       .string()
       .optional()
       .describe(
-        'Trimmed text query matched against control elements, subjects, and details; absent when unset.',
+        'Trimmed text query matched against index fields and reroute cancellation statements, absent when unset.',
       ),
     totalCount: z
       .number()
       .int()
-      .describe(
-        'Advisories on date that match categories, control_element, and query, before paging.',
-      ),
+      .describe('Known matching advisories before paging. A lower bound when partial is true.'),
     truncated: z
       .boolean()
       .optional()
@@ -267,7 +257,7 @@ export const listAdvisories = tool('faa_delays_list_advisories', {
     {
       reason: 'retry_deadline_exceeded',
       code: JsonRpcErrorCode.Timeout,
-      when: 'The 20 s retry budget ran out',
+      when: 'No index succeeded before the 20 s per-request retry budget or the 45 s search deadline expired',
       recovery:
         'The FAA advisories database is responding slowly; call faa_delays_list_advisories again in about a minute.',
       retryable: true,
@@ -294,7 +284,14 @@ export const listAdvisories = tool('faa_delays_list_advisories', {
   ],
 
   async handler(input, ctx) {
-    const date = input.date ?? new Date().toISOString().slice(0, 10);
+    const date = input.end_date ?? input.date ?? new Date().toISOString().slice(0, 10);
+    const dates = [date];
+    if (input.start_date) {
+      const startMs = Date.parse(input.start_date);
+      for (let ms = Date.parse(date) - DAY_MS; ms >= startMs; ms -= DAY_MS) {
+        dates.push(new Date(ms).toISOString().slice(0, 10));
+      }
+    }
     const { categories, limit, offset } = input;
     // Each `/`- or space-separated ICAO airport part as its FAA identifier: KORD/ZAU → ORD/ZAU.
     const element = input.control_element?.replace(
@@ -302,16 +299,9 @@ export const listAdvisories = tool('faa_delays_list_advisories', {
       (part) => resolveAirportCode(part)?.faaId ?? part,
     );
 
-    const index = await getAdvisoryService().listAdvisories(date, categories, ctx);
-    const query = input.query?.toLowerCase();
-    const matching = index.rows.filter(
-      (row) =>
-        (!element || hasControlElement(row.controlElement, element)) &&
-        (!query ||
-          row.controlElement?.toLowerCase().includes(query) ||
-          row.subject?.toLowerCase().includes(query) ||
-          row.details?.some((line) => line.toLowerCase().includes(query))),
-    );
+    const { daysRead, daysUnavailable, matching, rowCount, skippedRows, unavailableCancellations } =
+      await searchAdvisories(dates, categories, element, input.query, ctx);
+    const partial = daysUnavailable.length > 0 || unavailableCancellations > 0 || skippedRows > 0;
     const advisories = matching.slice(offset, offset + limit);
     const end = offset + advisories.length;
     const nextOffset = end < matching.length ? end : undefined;
@@ -325,30 +315,38 @@ export const listAdvisories = tool('faa_delays_list_advisories', {
 
     const notices: string[] = [];
     const inCategories = categories ? ` in ${categories.join(' or ')}` : '';
-    if (index.rows.length === 0) {
+    const period = input.start_date ? `${input.start_date} through ${date}` : date;
+    if (partial && (input.start_date || unavailableCancellations || !matching.length)) {
+      if (unavailableCancellations) {
+        notices.push(
+          `Could not verify the opening line of ${unavailableCancellations} reroute cancellation${unavailableCancellations === 1 ? '' : 's'}.`,
+        );
+      }
+      notices.push('Partial coverage. Retry from offset 0 when coverage changes.');
+    } else if (rowCount === 0) {
       notices.push(
         categories
-          ? `No ATCSCC advisories${inCategories} were issued on ${date} (UTC). Call faa_delays_list_advisories without categories to list every advisory issued that day.`
-          : `The FAA advisories database lists no ATCSCC advisories issued on ${date} (UTC).`,
+          ? `No ATCSCC advisories${inCategories} were issued on ${period} (UTC). Call faa_delays_list_advisories without categories to list every advisory issued ${input.start_date ? 'in that range' : 'that day'}.`
+          : `The FAA advisories database lists no ATCSCC advisories issued on ${period} (UTC).`,
       );
     } else if (input.query && matching.length === 0) {
       notices.push(
-        `No advisory${inCategories} issued on ${date} (UTC) matches query ${normalizeInline(input.query)}${element ? ` with control element ${normalizeInline(element)}` : ''}. Call faa_delays_list_advisories without query or broaden the filters.`,
+        `No advisory${inCategories} issued on ${period} (UTC) matches query ${normalizeInline(input.query)}${element ? ` with control element ${normalizeInline(element)}` : ''}. Call faa_delays_list_advisories without query or broaden the filters.`,
       );
     } else if (element && matching.length === 0) {
       notices.push(
-        `No advisory${inCategories} issued on ${date} (UTC) has control element ${normalizeInline(element)}, out of ${index.rows.length} read. Call faa_delays_list_advisories without control_element to list them.`,
+        `No advisory${inCategories} issued on ${period} (UTC) has control element ${normalizeInline(element)}, out of ${rowCount} read. Call faa_delays_list_advisories without control_element to list them.`,
       );
     } else if (offset >= matching.length) {
       notices.push(
         `offset ${offset} is past the last matching advisory (totalCount ${matching.length}). Call faa_delays_list_advisories with an offset below ${matching.length}, or 0 for the first page.`,
       );
     }
-    if (index.skippedRows > 0) {
+    if (skippedRows > 0) {
       notices.push(
-        index.skippedRows === 1
+        skippedRows === 1
           ? '1 FAA advisory index row could not be read and was skipped.'
-          : `${index.skippedRows} FAA advisory index rows could not be read and were skipped.`,
+          : `${skippedRows} FAA advisory index rows could not be read and were skipped.`,
       );
     }
     if (nextOffset !== undefined) {
@@ -362,16 +360,41 @@ export const listAdvisories = tool('faa_delays_list_advisories', {
     }
 
     ctx.log.info('Advisories listed', { date, shown: advisories.length, total: matching.length });
-    return { date, advisories, ...(nextOffset !== undefined && { nextOffset }) };
+    return {
+      date,
+      ...(input.start_date && {
+        startDate: input.start_date,
+        endDate: date,
+        daysRead,
+        daysUnavailable,
+      }),
+      ...(partial && { partial }),
+      advisories,
+      ...(nextOffset !== undefined && { nextOffset }),
+    };
   },
 
   format: (result) => {
-    const lines = [`## ATCSCC advisories · ${result.date}`, ''];
-    if (result.advisories.length === 0) lines.push('No advisories on this page.');
+    // Range results carry their last date under both date and endDate. Print it once.
+    const heading = ['## ATCSCC advisories'];
+    if (result.startDate) heading.push(`${result.startDate} through ${result.endDate}`);
+    if (result.date !== result.endDate) heading.push(result.date);
+    const lines = [heading.join(' · '), ''];
+    if (result.daysRead && result.daysUnavailable) {
+      lines.push(
+        `**Days read:** ${result.daysRead.join(', ')}`,
+        '',
+        `**Days unavailable:** ${result.daysUnavailable.join(', ') || 'none'}`,
+        '',
+      );
+    }
+    if (result.partial) lines.push('**Partial total** · known matches only.', '');
+    if (!result.partial && result.advisories.length === 0)
+      lines.push('No advisories on this page.');
     for (const advisory of result.advisories) {
       const parts = [
         `**ADVZY ${advisory.number}**`,
-        ...(advisory.date === result.date ? [] : [advisory.date]),
+        ...(result.startDate || advisory.date !== result.date ? [advisory.date] : []),
         advisory.controlElement ? inline(advisory.controlElement) : 'control element not listed',
         ...(advisory.subject ? [inline(advisory.subject)] : []),
         ...(advisory.sentAt ? [`sent ${inline(advisory.sentAt)}`] : []),

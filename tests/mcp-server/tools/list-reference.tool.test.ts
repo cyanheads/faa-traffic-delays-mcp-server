@@ -189,6 +189,18 @@ describe('static topics', () => {
     }
   });
 
+  it('identifiers directs range callers to the date on the advisory row', async () => {
+    const result = await run('identifiers');
+    const advisory = structured(result).identifiers.formats.find(
+      (entry: { identifier: string }) => entry.identifier === 'Advisory reference',
+    );
+    for (const text of [advisory.format, contentText(result)]) {
+      expect(text).toContain('each row');
+      expect(text).toContain('number as advisory_number and date as date');
+      expect(text).toContain('range end');
+    }
+  });
+
   it('identifiers names the delay profile start as the one event time the server rewrites', async () => {
     const result = await run('identifiers');
     const eventTimes = structured(result).identifiers.formats.find(

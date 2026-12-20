@@ -1183,6 +1183,26 @@ describe('parsePlannedEvent', () => {
     });
   });
 
+  it.each([
+    [' AFTER 0200 ', 'after', '0200'],
+    ['until\t0000', 'until', '0000'],
+    ['By  1300', 'by', '1300'],
+    ['BETWEEN 1500', 'between', '1500'],
+  ])('splits a qualified clock in time %j', (time, timeQualifier, timeUtc) => {
+    expect(parsePlannedEvent('-GA TO BCT AREA ROUTES', time)).toEqual({
+      text: 'GA TO BCT AREA ROUTES',
+      timeQualifier,
+      timeUtc,
+    });
+  });
+
+  it('keeps the full time when a qualified clock has extra data', () => {
+    expect(parsePlannedEvent('-GA TO BCT AREA ROUTES', 'BETWEEN 1500 AND 1700')).toEqual({
+      text: 'GA TO BCT AREA ROUTES',
+      timeUtc: 'BETWEEN 1500 AND 1700',
+    });
+  });
+
   it('prefers a non-empty upstream time over the parsed one', () => {
     expect(parsePlannedEvent('AFTER 1600\t-BOS GS POSSIBLE', ' 1615 ')).toMatchObject({
       timeQualifier: 'after',
@@ -1249,6 +1269,24 @@ describe('parseTerminalPlannedEvent', () => {
     ],
   ])('names no airport for %s', (_label, event) => {
     expect(parseTerminalPlannedEvent(event, undefined)).not.toHaveProperty('airports');
+  });
+
+  it('prefers the separate qualified clock without removing an event prefix', () => {
+    expect(parseTerminalPlannedEvent('UNTIL 0300\t-SEA/BFI GROUND STOP', 'AFTER 0400')).toEqual({
+      airports: ['SEA', 'BFI'],
+      text: 'UNTIL 0300 SEA/BFI GROUND STOP',
+      timeQualifier: 'after',
+      timeUtc: '0400',
+    });
+  });
+
+  it('keeps a leading airport group with a plain clock or a blank time field', () => {
+    const group = { airports: ['SEA', 'BFI'], text: 'SEA/BFI GROUND STOP' };
+    expect(parseTerminalPlannedEvent('-SEA/BFI GROUND STOP', ' 0200 ')).toEqual({
+      ...group,
+      timeUtc: '0200',
+    });
+    expect(parseTerminalPlannedEvent('-SEA/BFI GROUND STOP', '  ')).toEqual(group);
   });
 
   it('reads the leading identifier when the time comes from the time field', () => {

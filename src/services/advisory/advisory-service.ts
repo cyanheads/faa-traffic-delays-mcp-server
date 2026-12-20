@@ -16,6 +16,7 @@ import type { RequestContext } from '@cyanheads/mcp-ts-core/utils';
 import {
   FaaHttpClient,
   type HttpServiceOptions,
+  MAX_QUEUE_WAIT_MS,
   type UpstreamProfile,
 } from '@/services/upstream/faa-http-client.js';
 import { TtlCache } from '@/services/upstream/ttl-cache.js';
@@ -37,6 +38,12 @@ const DATE_SETTLES_AFTER_MS = 60 * 60 * 1000;
 
 const utcDate = (ms: number): string => new Date(ms).toISOString().slice(0, 10);
 
+const START_LIMIT = { perMs: 60_000, requests: 20 };
+// Reserve starts when independent callers consume a queue wait's worth of the host rate.
+const PRIMARY_THRESHOLD = Math.floor(
+  (MAX_QUEUE_WAIT_MS * START_LIMIT.requests) / START_LIMIT.perMs,
+);
+
 const PROFILE: UpstreamProfile = {
   accept: 'text/html',
   contractChangedReason: 'advisory_contract_changed',
@@ -44,7 +51,7 @@ const PROFILE: UpstreamProfile = {
   maxBodyBytes: 2 * 1024 * 1024,
   pacer: {
     cooldown: { baseMs: 5_000, maxMs: 60_000 },
-    limits: [{ perMs: 60_000, requests: 20 }],
+    limits: [START_LIMIT],
     maxConcurrent: 2,
     minStartGapMs: 500,
     name: 'FAA advisories database',
@@ -314,6 +321,12 @@ export function parseAdvisoryPage(html: string, url: string, date: string): Advi
     );
   }
   const text = decodeEntities(pre.content).trim();
+  if (/^no\s+message\.?$/i.test(text)) {
+    throw serviceUnavailable(
+      'The FAA advisories database returned a placeholder instead of the advisory text.',
+      { reason: 'advisory_service_unavailable', url },
+    );
+  }
   const afterText = html.slice(pre.end);
   const titleParts = title ? splitTitle(title) : undefined;
   let effectiveTime = labelledValue(afterText, 'EFFECTIVE TIME');
@@ -418,6 +431,9 @@ export class AdvisoryService implements Disposable {
   private readonly indexes: TtlCache;
   private readonly now: () => number;
   private readonly pages: TtlCache;
+  private readonly primaryCallers = new WeakSet<Context>();
+  private readonly primaryStarts: number[] = [];
+  private checkingCancellation = false;
 
   constructor(options: HttpServiceOptions = {}) {
     this.now = options.now ?? Date.now;
@@ -428,17 +444,65 @@ export class AdvisoryService implements Disposable {
 
   /** One advisory by number and UTC date (`YYYY-MM-DD`). */
   getAdvisory(advisoryNumber: number, date: string, ctx: Context): Promise<AdvisoryPage> {
+    return this.readPage(advisoryNumber, date, ctx, 'primary');
+  }
+
+  /**
+   * One cold cancellation load at a time leaves the other slot for indexes and direct reads.
+   * Give a burst of primary traffic one chance to clear before yielding the remaining starts.
+   * A skipped check is unknown, never a negative match.
+   */
+  async getCancellation(
+    row: AdvisoryIndexRow,
+    ctx: Context,
+    first: boolean,
+  ): Promise<AdvisoryPage | undefined> {
+    const key = `${row.date}/${row.number}`;
+    const waitMs = this.primaryWaitMs();
+    if (first && waitMs && !this.checkingCancellation) {
+      const existing = this.pages.getExisting<AdvisoryPage>(key, ctx.signal);
+      if (existing) return existing;
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(finish, waitMs);
+        function finish() {
+          clearTimeout(timer);
+          ctx.signal.removeEventListener('abort', finish);
+          resolve();
+        }
+        ctx.signal.addEventListener('abort', finish, { once: true });
+      });
+      ctx.signal.throwIfAborted();
+    }
+    if (this.checkingCancellation || this.primaryWaitMs() !== 0) {
+      return this.pages.getExisting<AdvisoryPage>(key, ctx.signal);
+    }
+    return this.readPage(row.number, row.date, ctx, 'cancellation');
+  }
+
+  private readPage(
+    advisoryNumber: number,
+    date: string,
+    ctx: Context,
+    purpose: 'primary' | 'cancellation',
+  ): Promise<AdvisoryPage> {
     const url = buildAdvisoryUrl(advisoryNumber, date);
     return this.pages.get(
       `${date}/${advisoryNumber}`,
       async () => {
-        const page = await this.client.request({
-          context: this.logContext('AdvisoryService.getAdvisory', ctx),
-          errorData: { url },
-          operation: PROFILE.service,
-          parse: (html) => parseAdvisoryPage(html, url, date),
-          url,
-        });
+        if (purpose === 'primary') this.recordPrimary(ctx);
+        else this.checkingCancellation = true;
+        const page = await this.client
+          .request({
+            context: this.logContext('AdvisoryService.getAdvisory', ctx),
+            errorData: { url },
+            operation: PROFILE.service,
+            parse: (html) => parseAdvisoryPage(html, url, date),
+            url,
+          })
+          .finally(() => {
+            // A caller may leave before the shared load settles.
+            if (purpose === 'cancellation') this.checkingCancellation = false;
+          });
         const ttlMs = page.found ? FINAL_TTL_MS : SHORT_TTL_MS;
         return { ttlMs, value: structuredClone(page) };
       },
@@ -460,6 +524,7 @@ export class AdvisoryService implements Disposable {
     return this.indexes.get(
       url,
       async () => {
+        this.recordPrimary(ctx);
         const index = await this.client.request({
           context: this.logContext('AdvisoryService.listAdvisories', ctx),
           errorData: { url },
@@ -480,6 +545,23 @@ export class AdvisoryService implements Disposable {
 
   [Symbol.dispose](): void {
     this.dispose();
+  }
+
+  /** Count cold callers, not individual dates of one range. Use the pacer's clock. */
+  private recordPrimary(ctx: Context): void {
+    if (this.primaryCallers.has(ctx)) return;
+    this.primaryCallers.add(ctx);
+    this.primaryStarts.push(Date.now());
+    if (this.primaryStarts.length > PRIMARY_THRESHOLD + 1) this.primaryStarts.shift();
+  }
+
+  /** Below the host rate, start now. At capacity, allow one wait. Above it, yield outright. */
+  private primaryWaitMs(): number | undefined {
+    const cutoff = Date.now() - MAX_QUEUE_WAIT_MS;
+    const recent = this.primaryStarts.filter((start) => start > cutoff);
+    if (recent.length > PRIMARY_THRESHOLD) return undefined;
+    const oldest = recent[0];
+    return oldest !== undefined && recent.length === PRIMARY_THRESHOLD ? oldest - cutoff : 0;
   }
 
   /** Whether the UTC day `date` ended over an hour ago, so no advisory can join it. */

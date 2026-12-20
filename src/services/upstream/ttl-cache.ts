@@ -51,25 +51,30 @@ export class TtlCache {
    * The load is never bound to `signal`: it serves every caller waiting on it.
    */
   get<T>(key: string, load: () => Promise<CacheLoad<T>>, signal: AbortSignal): Promise<T> {
+    const existing = this.getExisting<T>(key, signal);
+    if (existing) return existing;
+    const pending = load()
+      .then(({ ttlMs, value }) => {
+        this.store(key, value, ttlMs);
+        return value;
+      })
+      .finally(() => this.inflight.delete(key));
+    // A load every caller abandoned still settles; keep its rejection from going unhandled.
+    pending.catch(() => undefined);
+    this.inflight.set(key, pending);
+    return raceAbort(pending, signal);
+  }
+
+  /** Read a fresh entry or join a load without spending an upstream request on a miss. */
+  getExisting<T>(key: string, signal: AbortSignal): Promise<T> | undefined {
     const hit = this.entries.get(key);
     if (hit && hit.expiresAt > this.now()) {
       this.entries.delete(key);
       this.entries.set(key, hit);
       return Promise.resolve(hit.value as T);
     }
-    let pending = this.inflight.get(key) as Promise<T> | undefined;
-    if (!pending) {
-      pending = load()
-        .then(({ ttlMs, value }) => {
-          this.store(key, value, ttlMs);
-          return value;
-        })
-        .finally(() => this.inflight.delete(key));
-      // A load every caller abandoned still settles; keep its rejection from going unhandled.
-      pending.catch(() => undefined);
-      this.inflight.set(key, pending);
-    }
-    return raceAbort(pending, signal);
+    const pending = this.inflight.get(key) as Promise<T> | undefined;
+    return pending && raceAbort(pending, signal);
   }
 
   private store(key: string, value: unknown, ttlMs: number): void {

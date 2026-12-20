@@ -317,7 +317,14 @@ function plannedByAirport(plan: OperationsPlan): Map<string, PlannedProgram[]> |
   for (const { airports = [], ...item } of plan.terminalPlanned) {
     for (const airportId of airports) {
       const programs = byAirport.get(airportId) ?? [];
-      if (programs.some((seen) => seen.text === item.text && seen.timeUtc === item.timeUtc)) {
+      if (
+        programs.some(
+          (seen) =>
+            seen.text === item.text &&
+            seen.timeUtc === item.timeUtc &&
+            seen.timeQualifier === item.timeQualifier,
+        )
+      ) {
         continue;
       }
       programs.push(plan.advisory ? { ...item, advisory: plan.advisory } : item);
@@ -624,7 +631,7 @@ export const getAirportStatus = tool('faa_delays_get_airport_status', {
     }
     if (quietAirports.length > 0) {
       notices.push(
-        `For recent programs at quiet airports (${quietAirports.join(', ')}), call faa_delays_list_advisories with each airport as control_element, checking today's UTC date and the previous UTC date in separate calls.`,
+        `For recent programs at quiet airports (${quietAirports.join(', ')}), call faa_delays_list_advisories with each airport as control_element, yesterday’s UTC date as start_date and today’s UTC date as end_date.`,
       );
     }
     for (const row of airports) {
