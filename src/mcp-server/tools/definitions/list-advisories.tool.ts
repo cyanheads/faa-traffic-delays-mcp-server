@@ -66,7 +66,11 @@ const AdvisoryRowSchema = z
       .describe(
         "Further brief-title lines (FAA-authored): a reroute's or flow constrained area's name, constrained area, and valid period.",
       ),
-    sentAt: z.string().optional().describe('When the advisory was sent, ISO 8601 UTC.'),
+    sentAt: z.string().optional().describe('Earliest known send time in the index, ISO 8601 UTC.'),
+    resentAt: z
+      .array(z.string())
+      .optional()
+      .describe('Distinct later sends of the same advisory in ascending order, ISO 8601 UTC.'),
   })
   .describe('One advisory from the index.');
 
@@ -124,7 +128,7 @@ export const listAdvisories = tool('faa_delays_list_advisories', {
         .min(1)
         .default(50)
         .describe(
-          'Advisories per page (default 50). A UTC date lists at most 999 advisories, so 999 returns any date whole.',
+          'Advisories per page (default 50). A number can have distinct entries. Follow nextOffset while present.',
         ),
       offset: z
         .number()
@@ -168,6 +172,14 @@ export const listAdvisories = tool('faa_delays_list_advisories', {
       .optional()
       .describe(
         'True when missing indexes, skipped rows or unresolved cancellations make the total incomplete.',
+      ),
+    retryAfter: z
+      .number()
+      .int()
+      .nonnegative()
+      .optional()
+      .describe(
+        'Longest known remaining wait in seconds before retrying a partial search. See notice for the cause and recovery.',
       ),
     advisories: z
       .array(AdvisoryRowSchema)
@@ -221,7 +233,7 @@ export const listAdvisories = tool('faa_delays_list_advisories', {
       .string()
       .optional()
       .describe(
-        'Guidance on an empty date, a filter that matched nothing, an offset past the end, more pages, and index rows that could not be read.',
+        'Guidance on empty results, paging, and incomplete coverage. Unavailable dates and unchecked cancellations are grouped by cause, with retry advice for temporary failures.',
       ),
   },
   enrichmentTrailer: {
@@ -299,9 +311,9 @@ export const listAdvisories = tool('faa_delays_list_advisories', {
       (part) => resolveAirportCode(part)?.faaId ?? part,
     );
 
-    const { daysRead, daysUnavailable, matching, rowCount, skippedRows, unavailableCancellations } =
+    const { daysRead, daysUnavailable, matching, rowCount, skippedRows, coverage, retryAfter } =
       await searchAdvisories(dates, categories, element, input.query, ctx);
-    const partial = daysUnavailable.length > 0 || unavailableCancellations > 0 || skippedRows > 0;
+    const partial = Boolean(coverage) || skippedRows > 0;
     const advisories = matching.slice(offset, offset + limit);
     const end = offset + advisories.length;
     const nextOffset = end < matching.length ? end : undefined;
@@ -316,13 +328,10 @@ export const listAdvisories = tool('faa_delays_list_advisories', {
     const notices: string[] = [];
     const inCategories = categories ? ` in ${categories.join(' or ')}` : '';
     const period = input.start_date ? `${input.start_date} through ${date}` : date;
-    if (partial && (input.start_date || unavailableCancellations || !matching.length)) {
-      if (unavailableCancellations) {
-        notices.push(
-          `Could not verify the opening line of ${unavailableCancellations} reroute cancellation${unavailableCancellations === 1 ? '' : 's'}.`,
-        );
-      }
-      notices.push('Partial coverage. Retry from offset 0 when coverage changes.');
+    if (coverage) {
+      notices.push(coverage);
+    } else if (partial && (input.start_date || !matching.length)) {
+      notices.push('Partial coverage. Restart at offset 0 if coverage changes.');
     } else if (rowCount === 0) {
       notices.push(
         categories
@@ -369,6 +378,7 @@ export const listAdvisories = tool('faa_delays_list_advisories', {
         daysUnavailable,
       }),
       ...(partial && { partial }),
+      ...(retryAfter !== undefined && { retryAfter }),
       advisories,
       ...(nextOffset !== undefined && { nextOffset }),
     };
@@ -389,6 +399,7 @@ export const listAdvisories = tool('faa_delays_list_advisories', {
       );
     }
     if (result.partial) lines.push('**Partial total** · known matches only.', '');
+    if (result.retryAfter !== undefined) lines.push(`Retry after ${result.retryAfter} s.`, '');
     if (!result.partial && result.advisories.length === 0)
       lines.push('No advisories on this page.');
     for (const advisory of result.advisories) {
@@ -398,6 +409,7 @@ export const listAdvisories = tool('faa_delays_list_advisories', {
         advisory.controlElement ? inline(advisory.controlElement) : 'control element not listed',
         ...(advisory.subject ? [inline(advisory.subject)] : []),
         ...(advisory.sentAt ? [`sent ${inline(advisory.sentAt)}`] : []),
+        ...(advisory.resentAt ? [`resent ${advisory.resentAt.map(inline).join(', ')}`] : []),
       ];
       lines.push(`- ${parts.join(' · ')}`);
       if (advisory.details) lines.push(`  - Details: ${advisory.details.map(inline).join(' · ')}`);

@@ -12,7 +12,7 @@ import vm from 'node:vm';
 import { createFetchMock, createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AdvisoryService } from '@/services/advisory/advisory-service.js';
-import { htmlResponse, readFixture } from '../../helpers/faa-fakes.js';
+import { readFixture } from '../../helpers/faa-fakes.js';
 
 /**
  * A full, synchronous collection. Bun runs on JavaScriptCore, where `--expose_gc` exposes nothing
@@ -63,6 +63,8 @@ const indexPage = (): string =>
  * body over about 1 MB into an external string, whose characters sit outside the V8 heap.
  */
 async function liveBytes(): Promise<number> {
+  // Let the response reader and its promise continuations unwind before collecting on Bun.
+  await new Promise((resolve) => setImmediate(resolve));
   // V8 keeps the subject of the last RegExp match alive; point it at a short string first.
   /reset/.exec('reset');
   for (let pass = 0; pass < 3; pass++) {
@@ -88,11 +90,15 @@ describe('AdvisoryService cache memory', () => {
     service?.dispose();
   });
 
-  /** A service whose every response is a freshly built page, so the test holds no reference to one. */
+  /** Keep the fixture allocation outside both samples. Each fetch decodes a fresh copy. */
   function serve(build: () => string): AdvisoryService {
+    const bytes = new TextEncoder().encode(build());
     service = new AdvisoryService({
       fetch: createFetchMock([
-        { match: /^https:\/\/www\.fly\.faa\.gov\//, respond: () => htmlResponse(build()) },
+        {
+          match: /^https:\/\/www\.fly\.faa\.gov\//,
+          respond: () => new Response(bytes.slice(), { headers: { 'content-type': 'text/html' } }),
+        },
       ]).fetch,
     });
     return service;

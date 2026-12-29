@@ -9,13 +9,19 @@ import type { AdvisoryCategory } from '@/services/advisory/advisory-ref.js';
 import { type AdvisoryIndexRow, getAdvisoryService } from '@/services/advisory/advisory-service.js';
 
 const SEARCH_BUDGET_MS = 45_000;
-const ADVISORY_FAILURES = new Set([
-  'advisory_service_unavailable',
-  'advisory_contract_changed',
-  'upstream_rate_limited',
-  'retry_deadline_exceeded',
-  'pacer_shed',
-]);
+const SERVICE_GAPS = {
+  advisory_service_unavailable: 'FAA service unavailable',
+  advisory_contract_changed: 'FAA layout or path changed',
+  upstream_rate_limited: 'FAA rate limit',
+  retry_deadline_exceeded: 'deadline exceeded',
+  pacer_shed: 'local pacing',
+};
+type ServiceGap = keyof typeof SERVICE_GAPS;
+type Gap = ServiceGap | 'busy' | 'missing' | 'unrecognized';
+
+function isServiceGap(value: unknown): value is ServiceGap {
+  return typeof value === 'string' && Object.hasOwn(SERVICE_GAPS, value);
+}
 
 /** Fold both operands for literal matching without changing the query echo or FAA text. */
 export function foldQuery(text: string): string {
@@ -61,6 +67,8 @@ async function readBatch<Key, Value>(
 ) {
   const pending = keys.values();
   const values = new Map<Key, Value>();
+  const gaps = new Map<Key, ServiceGap>();
+  let retryAtMs: number | undefined;
   let failure: McpError | undefined;
   async function worker() {
     for (const key of pending) {
@@ -71,13 +79,23 @@ async function readBatch<Key, Value>(
         if (signal.aborted) return;
         if (!(error instanceof McpError)) throw error;
         const reason = error.data?.reason;
-        if (typeof reason !== 'string' || !ADVISORY_FAILURES.has(reason)) throw error;
+        if (!isServiceGap(reason)) throw error;
+        gaps.set(key, reason);
+        const wait = error.data?.retryAfter;
+        if (
+          reason !== 'advisory_contract_changed' &&
+          typeof wait === 'number' &&
+          Number.isFinite(wait) &&
+          wait >= 0
+        ) {
+          retryAtMs = Math.max(retryAtMs ?? 0, Date.now() + wait * 1000);
+        }
         failure ??= error;
       }
     }
   }
   await Promise.all(Array.from({ length: concurrency }, worker));
-  return { values, failure };
+  return { values, failure, gaps, retryAtMs };
 }
 
 /** Search newest-first dates under one caller-local deadline. Shared loads keep their own timers. */
@@ -94,13 +112,13 @@ export async function searchAdvisories(
   const signal = AbortSignal.any([ctx.signal, deadline.signal]);
   const caller = { ...ctx, signal };
   try {
-    const { values: indexes, failure } = await readBatch(dates, signal, 2, (date) =>
+    const indexes = await readBatch(dates, signal, 2, (date) =>
       service.listAdvisories(date, categories, caller),
     );
     ctx.signal.throwIfAborted();
-    if (!indexes.size) {
+    if (!indexes.values.size) {
       throw (
-        failure ??
+        indexes.failure ??
         timeout('The FAA advisory indexes did not arrive before the search deadline.', {
           reason: 'retry_deadline_exceeded',
         })
@@ -115,7 +133,7 @@ export async function searchAdvisories(
     const unresolved: AdvisoryIndexRow[] = [];
     let skippedRows = 0;
     for (const date of dates) {
-      const index = indexes.get(date);
+      const index = indexes.values.get(date);
       if (!index) {
         daysUnavailable.push(date);
         continue;
@@ -137,17 +155,19 @@ export async function searchAdvisories(
         }
       }
     }
-    const { values: cancellationMatches } = await readBatch(unresolved, signal, 1, async (row) => {
+    const cancellations = await readBatch(unresolved, signal, 1, async (row) => {
       const page = await service.getCancellation(row, caller, row === unresolved[0]);
-      if (!page?.found || !page.text) return;
-      return cancellationLine(page.text)?.includes(query);
+      if (!page) return 'busy' as const;
+      if (!page.found) return 'missing' as const;
+      return cancellationLine(page.text ?? '')?.includes(query) ?? ('unrecognized' as const);
     });
     ctx.signal.throwIfAborted();
-    let unavailableCancellations = 0;
+    const unchecked: Gap[] = [];
     for (const row of unresolved) {
-      const matched = cancellationMatches.get(row);
-      if (matched === undefined) unavailableCancellations++;
-      else if (matched) hits.add(row);
+      const matched = cancellations.values.get(row);
+      if (matched === true) hits.add(row);
+      else if (matched !== false)
+        unchecked.push(matched ?? cancellations.gaps.get(row) ?? 'retry_deadline_exceeded');
     }
     return {
       daysRead,
@@ -155,10 +175,65 @@ export async function searchAdvisories(
       rowCount: rows.length,
       matching: rows.filter((row) => hits.has(row)),
       skippedRows,
-      unavailableCancellations,
+      ...coverageNotice(
+        daysUnavailable,
+        indexes.gaps,
+        unchecked,
+        indexes.retryAtMs,
+        cancellations.retryAtMs,
+      ),
     };
   } finally {
     clearTimeout(timer);
     deadline.abort();
   }
+}
+
+/** The search deadline leaves unfinished keys with neither a value nor a service error. */
+function coverageNotice(
+  days: string[],
+  indexGaps: Map<string, ServiceGap>,
+  unchecked: Gap[],
+  indexRetryMs?: number,
+  pageRetryMs?: number,
+) {
+  if (!days.length && !unchecked.length) return {};
+  const byDate = Map.groupBy(days, (date) => indexGaps.get(date) ?? 'retry_deadline_exceeded');
+  const byPage = Map.groupBy(unchecked, (cause) => cause);
+  const parts = ['Partial coverage.'];
+  for (const [cause, dates] of byDate)
+    parts.push(`Unavailable indexes — ${SERVICE_GAPS[cause]} (${dates.join(', ')}).`);
+  if (unchecked.length) {
+    const counts = [...byPage].map(([cause, { length: n }]) => {
+      const plural = n === 1 ? '' : 's';
+      switch (cause) {
+        case 'busy':
+          return `${n} busy check${plural}`;
+        case 'missing':
+          return `${n} missing page${plural}`;
+        case 'unrecognized':
+          return `${n} unrecognized opening line${plural}`;
+        default:
+          return `${n} — ${SERVICE_GAPS[cause]}`;
+      }
+    });
+    parts.push(
+      `Could not verify ${unchecked.length} reroute cancellation${unchecked.length === 1 ? '' : 's'} (${counts.join(', ')}).`,
+    );
+  }
+  const transient = [...byDate.keys(), ...byPage.keys()].some(
+    (cause) => !['advisory_contract_changed', 'missing', 'unrecognized'].includes(cause),
+  );
+  const retryAtMs = Math.max(indexRetryMs ?? 0, pageRetryMs ?? 0);
+  const retryAfter =
+    indexRetryMs === undefined && pageRetryMs === undefined
+      ? undefined
+      : Math.max(0, Math.ceil((retryAtMs - Date.now()) / 1000));
+  if (transient) {
+    const when = retryAfter === undefined ? ' in about a minute' : '';
+    parts.push(`Retry${when} with the same filters and offset 0.`);
+  } else {
+    parts.push('Restart at offset 0 if coverage changes.');
+  }
+  return { coverage: parts.join(' '), retryAfter };
 }

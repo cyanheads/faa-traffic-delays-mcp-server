@@ -622,6 +622,69 @@ describe('parseAdvisoryPage', () => {
 });
 
 describe('parseAdvisoryIndex', () => {
+  it('merges sparse and unordered sends across categories, retaining each valid minute once', () => {
+    const send = (sent: string) => indexRow('advn=5&adv_date=10012026', 'DCC', 'A<BR>B', sent);
+    const sparse = indexRow('advn=6&adv_date=10012026', '', '', '');
+    const html = indexPage(
+      [
+        send(''),
+        send('10/01/26 11:25'),
+        sparse,
+        send('10/01/26 11:25'),
+        INDEX_HEAD,
+        send('10/01/26 11:23'),
+        send('10/01/26 11:24'),
+        send('invalid'),
+        sparse,
+      ].join(''),
+    );
+    expect(parseAdvisoryIndex(html, INDEX_URL)).toEqual({
+      rows: [
+        { number: 6, date: '2026-10-01' },
+        {
+          number: 5,
+          date: '2026-10-01',
+          controlElement: 'DCC',
+          subject: 'A',
+          details: ['B'],
+          sentAt: '2026-10-01T11:23:00Z',
+          resentAt: ['2026-10-01T11:24:00Z', '2026-10-01T11:25:00Z'],
+        },
+      ],
+      skippedRows: 0,
+    });
+  });
+
+  it('keeps distinct titles, detail lines, control elements and linked dates for one number in index order', () => {
+    const link = 'advn=5&adv_date=10012026';
+    const html = indexPage(
+      [
+        indexRow(link, 'DCC', 'A<BR>B<BR>C', ''),
+        indexRow(link, 'DCC', 'A<BR>B,C', ''),
+        indexRow(link, 'DCC', 'B<BR>B<BR>C', ''),
+        indexRow(link, 'SEA', 'A<BR>B<BR>C', ''),
+        indexRow('advn=5&adv_date=09302026', 'DCC', 'A<BR>B<BR>C', ''),
+      ].join(''),
+    );
+    const row = {
+      number: 5,
+      date: '2026-10-01',
+      controlElement: 'DCC',
+      subject: 'A',
+      details: ['B', 'C'],
+    };
+    expect(parseAdvisoryIndex(html, INDEX_URL)).toEqual({
+      rows: [
+        row,
+        { ...row, details: ['B,C'] },
+        { ...row, subject: 'B' },
+        { ...row, controlElement: 'SEA' },
+        { ...row, date: '2026-09-30' },
+      ],
+      skippedRows: 0,
+    });
+  });
+
   const read = (fixture: string) => parseAdvisoryIndex(readFixture(fixture), INDEX_URL);
   const numbers = (rows: AdvisoryIndexRow[]): number[] => rows.map((row) => row.number);
   const rowNumbered = (rows: AdvisoryIndexRow[], number: number) =>

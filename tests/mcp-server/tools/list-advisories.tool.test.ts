@@ -443,7 +443,7 @@ describe('input', () => {
     expect(harness.calls).toHaveLength(0);
   });
 
-  it('advertises limit with a floor of 1, no 200 ceiling, and 999 as the whole-date value', () => {
+  it('advertises limit with a floor of 1 and no ceiling or assumed whole-date value', () => {
     const schema = z.toJSONSchema(listAdvisories.input, { io: 'input' }) as {
       properties: Record<string, Record<string, unknown>>;
     };
@@ -451,7 +451,7 @@ describe('input', () => {
     expect(schema.properties.limit).toEqual({
       default: 50,
       description:
-        'Advisories per page (default 50). A UTC date lists at most 999 advisories, so 999 returns any date whole.',
+        'Advisories per page (default 50). A number can have distinct entries. Follow nextOffset while present.',
       maximum: Number.MAX_SAFE_INTEGER,
       minimum: 1,
       type: 'integer',
@@ -543,6 +543,109 @@ describe('UTC ranges and reroute cancellations', () => {
     expect(contentText(result)).toContain('Days read:** 2026-12-03');
     expect(contentText(result)).toContain('Days unavailable:** none');
     expect(contentText(result)).toContain('lists no ATCSCC advisories');
+  });
+
+  it('pages filtered resends once, preserving every known time alongside partial coverage', async () => {
+    const send = (time: string) =>
+      indexRow('advn=39&adv_date=12032026', 'DCC', 'REROUTE CANCELLATION', time);
+    replaceRoutes({
+      [allUrl(date)]: () =>
+        htmlResponse(
+          indexPage(
+            send('12/03/26 11:57') + original + send('12/03/26 11:55') + send('12/03/26 11:56'),
+          ),
+        ),
+      [allUrl(previous)]: gone,
+      ...cancellations('12032026', { 39: query }),
+    });
+    const input = { ...range, query, limit: 1 };
+    const first = await withLadder(() => run(input));
+    expect(structured(first)).toMatchObject({
+      partial: true,
+      totalCount: 2,
+      nextOffset: 1,
+      advisories: [
+        {
+          number: 39,
+          sentAt: '2026-12-03T11:55:00Z',
+          resentAt: ['2026-12-03T11:56:00Z', '2026-12-03T11:57:00Z'],
+        },
+      ],
+    });
+    expect(contentText(first)).toContain(
+      'sent 2026-12-03T11:55:00Z · resent 2026-12-03T11:56:00Z, 2026-12-03T11:57:00Z',
+    );
+    const last = await withLadder(() => run({ ...input, offset: 1 }));
+    expect(numbers(last)).toEqual([23]);
+    expect(structured(last)).not.toHaveProperty('nextOffset');
+    expect(structured(last).advisories[0]).not.toHaveProperty('resentAt');
+    expect(numbers(await withLadder(() => run({ ...input, offset: 2 })))).toEqual([]);
+  });
+
+  it('groups permanent coverage gaps without prescribing a retry', async () => {
+    replaceRoutes({
+      [allUrl(date)]: () =>
+        htmlResponse(
+          indexPage(
+            `${candidate}${candidate.replace('39', '38')}${candidate.replace('39', '37')}<tr><td>x`,
+          ),
+        ),
+      [allUrl(previous)]: gone,
+      [page]: () => htmlResponse('NO Advisory.'),
+      [advisoryUrl(38, '12032026')]: () => htmlResponse('<PRE>REMARKS:</PRE>'),
+      [advisoryUrl(37, '12032026')]: gone,
+    });
+    const result = await withLadder(() => run({ ...range, query }));
+    expect(structured(result)).not.toHaveProperty('retryAfter');
+    for (const notice of [structured(result).notice, contentText(result)]) {
+      expect(notice).toContain('FAA layout or path changed (2026-12-02)');
+      expect(notice).toContain('1 missing page');
+      expect(notice).toContain('1 unrecognized opening line');
+      expect(notice).toContain('1 — FAA layout or path changed');
+      expect(notice).toContain('1 FAA advisory index row');
+      expect(notice).not.toMatch(/retry|minute/i);
+    }
+  });
+
+  it.each([0, 90])(
+    'reports a remaining wait of %i seconds for single-date cancellations',
+    async (retryAfter) => {
+      replaceRoutes({
+        [allUrl(date)]: () => htmlResponse(indexPage(candidate)),
+      });
+      vi.spyOn(getAdvisoryService(), 'getCancellation').mockRejectedValueOnce(
+        rateLimited('shed', { reason: 'pacer_shed', retryAfter }),
+      );
+      const result = await withLadder(() => run({ date, query }));
+      expect(structured(result)).toMatchObject({ partial: true, totalCount: 0, retryAfter });
+      expect(contentText(result)).toContain(`Retry after ${retryAfter} s`);
+    },
+  );
+
+  it('ages the longest known wait while subsequent real page checks run', async () => {
+    vi.setSystemTime(new Date('2026-12-04T00:00:00Z'));
+    replaceRoutes({
+      [allUrl(date)]: () => htmlResponse(indexPage(candidate + original)),
+      [allUrl(previous)]: gone,
+      [page]: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 2100));
+        return new Response('slow', { status: 429, headers: { 'Retry-After': '60' } });
+      },
+    });
+    vi.spyOn(getAdvisoryService(), 'listAdvisories').mockRejectedValueOnce(
+      rateLimited('shed', { reason: 'pacer_shed', retryAfter: 90 }),
+    );
+    const result = await withLadder(() =>
+      run({ start_date: previous, end_date: '2026-12-04', query }),
+    );
+    expect(structured(result)).toMatchObject({ partial: true, retryAfter: 87, totalCount: 1 });
+    expect(contentText(result)).toContain('Retry after 87 s.');
+    for (const notice of [structured(result).notice, contentText(result)]) {
+      expect(notice).toContain('local pacing (2026-12-04)');
+      expect(notice).toContain('FAA layout or path changed (2026-12-02)');
+      expect(notice).toContain('1 — FAA rate limit');
+      expect(notice).toContain('Retry with the same filters and offset 0');
+    }
   });
 
   it('combines filtered days before paging and prints even the end date beside its rows', async () => {
@@ -650,6 +753,10 @@ describe('UTC ranges and reroute cancellations', () => {
         totalCount: 1,
       });
       expect(contentText(partial)).toContain('1 reroute cancellation');
+      if (_label === 'outage') {
+        expect(structured(partial).notice).toContain('FAA service unavailable');
+        expect(contentText(partial)).toContain('about a minute');
+      }
       const zero = await withLadder(() => run({ date, query: 'CANCELLED.' }));
       expect(structured(zero)).toMatchObject({ partial: true, totalCount: 0, advisories: [] });
       expect(structured(zero).notice).toContain('offset 0');
@@ -722,6 +829,8 @@ describe('UTC ranges and reroute cancellations', () => {
     });
     expect(contentText(result)).toContain('Partial');
     expect(contentText(result)).not.toContain('lists no');
+    expect(structured(result)).toHaveProperty('retryAfter', 300);
+    expect(contentText(result)).toContain('FAA rate limit (2026-12-02)');
   });
 
   it('qualifies a filtered miss when rows were skipped even with every index available', async () => {
@@ -737,6 +846,11 @@ describe('UTC ranges and reroute cancellations', () => {
   });
 
   it('surfaces a declared failure and recovery if every index fails', async () => {
+    replaceRoutes({ [allUrl(date)]: gone, [allUrl(previous)]: () => htmlResponse('offline') });
+    const mixed = await withLadder(() => run(range));
+    expect(errorOf(mixed).data?.reason).toBe('advisory_contract_changed');
+    expect(contentText(mixed)).toContain('faa_delays_get_advisory');
+
     replaceRoutes({ [allUrl(date)]: gone, [allUrl(previous)]: gone });
     const result = await withLadder(() => run(range));
     expect(errorOf(result).data?.reason).toBe('advisory_contract_changed');
@@ -747,6 +861,44 @@ describe('UTC ranges and reroute cancellations', () => {
 
   const days = descending(20, 1).map((n) => `2026-11-${String(n).padStart(2, '0')}`);
   const max = { start_date: '2026-11-01', end_date: '2026-11-20' };
+  it('reports all nineteen paced dates in order and recovers with the same filters at offset zero', async () => {
+    const october = descending(31, 13).map((day) => `2026-10-${day}`);
+    replaceRoutes(
+      Object.fromEntries(
+        [...days, ...october].map((day) => [
+          allUrl(day),
+          () =>
+            htmlResponse(
+              indexPage(original.replace('12032026', `${day.slice(5, 7)}${day.slice(8)}2026`)),
+            ),
+        ]),
+      ),
+    );
+    const input = { start_date: '2026-10-13', end_date: '2026-11-01', query, limit: 1 };
+    const partial = await withLadder(async () => {
+      await run(max);
+      return run(input);
+    });
+    expect(structured(partial)).toMatchObject({
+      daysRead: ['2026-11-01'],
+      daysUnavailable: october,
+      partial: true,
+      retryAfter: 51,
+      totalCount: 1,
+    });
+    expect(contentText(partial)).toContain(`local pacing (${october.join(', ')})`);
+    expect(harness.calls).toHaveLength(20);
+    const complete = await withLadder(() => run(input));
+    expect(structured(complete)).toMatchObject({
+      totalCount: 20,
+      daysUnavailable: [],
+      nextOffset: 1,
+    });
+    expect(structured(complete)).not.toHaveProperty('retryAfter');
+    expect(structured(complete)).not.toHaveProperty('partial');
+    expect(harness.calls).toHaveLength(39);
+  });
+
   it('shares a cancellation page with a direct reader and a second search', async () => {
     replaceRoutes({
       [allUrl(date)]: () => htmlResponse(indexPage(candidate + original)),
@@ -802,6 +954,8 @@ describe('UTC ranges and reroute cancellations', () => {
     await vi.advanceTimersByTimeAsync(500);
     expect(numbers(await second)).toEqual([37, 23]);
     expect(contentText(await second)).toContain('1 reroute cancellation');
+    expect(contentText(await second)).toContain('1 busy check');
+    expect(contentText(await second)).toContain('about a minute');
     expect(fetchedUrls()).not.toContain(advisoryUrl(38, '12032026'));
     const other = get(38);
     await vi.advanceTimersByTimeAsync(500);
@@ -943,6 +1097,8 @@ describe('UTC ranges and reroute cancellations', () => {
       totalCount: 0,
     });
     expect(contentText(result)).toContain('20 reroute cancellations');
+    expect(contentText(result)).toContain('20 — local pacing');
+    expect(structured(result)).toHaveProperty('retryAfter', 51);
     const retry = await withLadder(() => run({ ...max, query, limit: 1000 }));
     expect(structured(retry)).not.toHaveProperty('partial');
     expect(structured(retry).advisories.map((row) => row.date)).toEqual(days);
@@ -967,6 +1123,7 @@ describe('UTC ranges and reroute cancellations', () => {
       }),
     );
     expect(seen.mock.calls.length).toBeLessThan(10);
+    expect(completed.mock.calls[0]?.[0].structuredContent.notice).toContain('deadline exceeded');
     await vi.advanceTimersByTimeAsync(20_000);
     await pending;
   });

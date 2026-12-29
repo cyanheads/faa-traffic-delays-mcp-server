@@ -63,11 +63,11 @@ const PROFILE: UpstreamProfile = {
 /** What an advisory page yields. `found: false` is the database's own "NO Advisory." page. */
 export interface AdvisoryPage {
   controlElement?: string;
-  /** End of the effective period, ISO 8601 UTC; present with `effectiveStart`. */
+  /** End of the advisory notice's effective period, ISO 8601 UTC. */
   effectiveEnd?: string;
-  /** Start of the effective period, ISO 8601 UTC; present with `effectiveEnd`. */
+  /** Start of the advisory notice's effective period, ISO 8601 UTC. */
   effectiveStart?: string;
-  /** Effective period as printed, `DDHHMM-DDHHMM` (UTC). */
+  /** The advisory notice's effective period as printed, `DDHHMM-DDHHMM` (UTC). */
   effectiveTime?: string;
   found: boolean;
   /** Signature time, ISO 8601 UTC. */
@@ -85,7 +85,9 @@ export interface AdvisoryIndexRow {
   /** Brief-title lines after the first (a reroute or FCA name, constrained area, valid period). */
   details?: string[];
   number: number;
-  /** Send time, ISO 8601 UTC. */
+  /** Later distinct sends in ascending order, ISO 8601 UTC. */
+  resentAt?: string[];
+  /** Earliest known index send time, ISO 8601 UTC. */
   sentAt?: string;
   subject?: string;
 }
@@ -238,6 +240,28 @@ function sendTime(value: string, pattern: RegExp, advisoryDate: string): string 
 }
 
 /**
+ * Resolve an FAA day and clock against a UTC date, preferring the anchor month on a tie.
+ * Plan items, event windows and advisory notices all omit the month and year.
+ */
+export function nearestUtcMinute(
+  anchorDate: string,
+  day: number,
+  hour: number,
+  minute: number,
+): string | undefined {
+  const anchorMs = Date.parse(anchorDate);
+  const daysAway = (iso: string): number => Math.abs(Date.parse(iso.slice(0, 10)) - anchorMs);
+  const year = Number(anchorDate.slice(0, 4));
+  const month = Number(anchorDate.slice(5, 7));
+  let nearest: string | undefined;
+  for (const offset of [0, -1, 1]) {
+    const candidate = utcMinute(...addMonths(year, month, offset), day, hour, minute);
+    if (candidate && (!nearest || daysAway(candidate) < daysAway(nearest))) nearest = candidate;
+  }
+  return nearest;
+}
+
+/**
  * The ISO 8601 start and end of a printed `DDHHMM-DDHHMM` effective period, which names days of
  * month only. The start is the date with its day nearest the advisory's UTC date, in the month
  * before, the same month, or the month after (the same month on a tie), so a re-sent reroute keeps
@@ -252,17 +276,7 @@ function effectivePeriod(
   if (!EFFECTIVE_LINE.test(effectiveTime)) return;
   // Fixed-width fields: start day, hour, minute at 0, 2, 4; end day, hour, minute at 7, 9, 11.
   const field = (at: number): number => Number(effectiveTime.slice(at, at + 2));
-  const anchorMs = Date.parse(advisoryDate);
-  const daysAway = (iso: string): number => Math.abs(Date.parse(iso.slice(0, 10)) - anchorMs);
-  const year = Number(advisoryDate.slice(0, 4));
-  const month = Number(advisoryDate.slice(5, 7));
-  let effectiveStart: string | undefined;
-  for (const offset of [0, -1, 1]) {
-    const candidate = utcMinute(...addMonths(year, month, offset), field(0), field(2), field(4));
-    if (candidate && (!effectiveStart || daysAway(candidate) < daysAway(effectiveStart))) {
-      effectiveStart = candidate;
-    }
-  }
+  const effectiveStart = nearestUtcMinute(advisoryDate, field(0), field(2), field(4));
   if (!effectiveStart) return;
   const startYear = Number(effectiveStart.slice(0, 4));
   const startMonth = Number(effectiveStart.slice(5, 7));
@@ -421,8 +435,24 @@ export function parseAdvisoryIndex(html: string, url: string): AdvisoryIndex {
       { reason: 'advisory_contract_changed', retryable: false, url },
     );
   }
-  rows.sort((a, b) => b.number - a.number);
-  return { rows, skippedRows };
+  // A number can carry distinct titles. Encode field and line boundaries even in FAA punctuation.
+  const groups = Map.groupBy(rows, ({ date, number, controlElement, subject, details }) =>
+    JSON.stringify([date, number, controlElement, subject, details]),
+  );
+  const advisories: AdvisoryIndexRow[] = [];
+  for (const group of groups.values()) {
+    const first = group[0];
+    if (!first) continue;
+    if (group.length > 1) {
+      const times = new Set(group.flatMap((row) => (row.sentAt ? [row.sentAt] : [])));
+      const [sentAt, ...resentAt] = [...times].sort();
+      if (sentAt) first.sentAt = sentAt;
+      if (resentAt.length) first.resentAt = resentAt;
+    }
+    advisories.push(first);
+  }
+  advisories.sort((a, b) => b.number - a.number);
+  return { rows: advisories, skippedRows };
 }
 
 /** Client for ATCSCC advisory pages and the per-date advisory index. */
