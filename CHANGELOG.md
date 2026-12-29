@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.5.1](changelog/0.5.x/0.5.1.md) — 2026-12-28
+
+The FAA operations plan now includes the event window, constraints and runway reports alongside planned programs.
+
 ## [0.5.0](changelog/0.5.x/0.5.0.md) — 2026-12-20 · ⚠️ Breaking
 
 Search up to 20 UTC days of FAA advisories and find reroute cancellations by name.
