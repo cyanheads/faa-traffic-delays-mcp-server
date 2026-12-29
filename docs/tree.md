@@ -1,6 +1,6 @@
 # faa-traffic-delays-mcp-server - Directory Structure
 
-Generated on: 2026-12-20 22:48:48
+Generated on: 2026-12-29 03:56:48
 
 ```text
 faa-traffic-delays-mcp-server/
@@ -136,7 +136,6 @@ faa-traffic-delays-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── refresh-airport-directory.ts
 │   ├── release-github.ts
 │   └── tree.ts
@@ -164,7 +163,8 @@ faa-traffic-delays-mcp-server/
 │   ├── services/
 │   │   ├── advisory/
 │   │   │   ├── advisory-ref.ts
-│   │   │   └── advisory-service.ts
+│   │   │   ├── advisory-service.ts
+│   │   │   └── plan-advisory.ts
 │   │   ├── airport-directory/
 │   │   │   ├── airport-directory.ts
 │   │   │   └── nasr-airports.generated.ts

@@ -121,8 +121,12 @@ const EVENT_TYPE_REFERENCE: {
     eventType: 'deicing',
     label: 'Deicing',
     meaning:
-      'The airport has a formal deicing program in effect; the ATCSCC monitors it so a deiced aircraft is not given further traffic management delay.',
-    keyFields: ['startedAt (startTime on faa_delays_list_active_events rows)'],
+      'The airport has a formal deicing program in effect. The ATCSCC monitors it so a deiced aircraft is not given further traffic management delay. The FAA entry expires at expiresAt. Deicing may continue beyond that time.',
+    keyFields: [
+      'startedAt (startTime on faa_delays_list_active_events rows)',
+      'expiresAt (endTime on faa_delays_list_active_events rows)',
+      'updatedAt',
+    ],
   },
 ];
 
@@ -330,13 +334,13 @@ const IDENTIFIER_FORMATS: { example: string; format: string; identifier: string 
   {
     identifier: 'Operations-plan time',
     format:
-      "HHMM UTC with no date; its day comes from the plan's event window (the EVENT TIME line of the plan advisory), which can start on the UTC day after the advisory date.",
+      'HHMM UTC. When the FAA prints a day with the clock, timeDate gives the UTC date. Leave other items undated. The plan window can start the day after the advisory date, and eventStart alone cannot date an item.',
     example: '1600',
   },
   {
     identifier: 'Advisory effective time',
     format:
-      'DDHHMM-DDHHMM in UTC (day of month, hour, minute), returned as printed in effectiveTime. faa_delays_get_advisory resolves it to ISO 8601 effectiveStart and effectiveEnd: the start on the date nearest the advisory date with that day of month (previous, same, or next month), the end on the first date at or after the start with its day of month, in the month of the start or the next.',
+      'The advisory notice runs for effectiveTime, printed as DDHHMM-DDHHMM UTC. The ISO start (effectiveStart) uses the nearest matching day in the previous, same or next month. The end (effectiveEnd) uses the first matching day on or after the start in its month or the next. Read GROUND STOP PERIOD, CUMULATIVE PROGRAM PERIOD or CNX PERIOD in text for program hours. A cancellation notice can outlast the program.',
     example: '151900-160159 on 2026-07-15: 2026-07-15T19:00:00Z to 2026-07-16T01:59:00Z',
   },
   {

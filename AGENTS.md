@@ -3,9 +3,9 @@
 **Server:** faa-traffic-delays-mcp-server
 **Package:** `@cyanheads/faa-traffic-delays-mcp-server`
 **Version:** 0.5.0
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
-**Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.5.0
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.29`
+**Engines:** Bun ≥1.5.0, Node ≥24.0.0
+**MCP SDK:** `@modelcontextprotocol/server` ^2.6.0
 **Zod:** ^4.6.7
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
@@ -151,6 +151,7 @@ src/
       types.ts                          # Normalized feed domain types
     advisory/
       advisory-service.ts               # ATCSCC advisories database client, advisory page and per-date index parsers
+      plan-advisory.ts                  # Event window, constraints, runway reports and planned AFP lines from plan text
       advisory-ref.ts                   # Advisory references mined from feed and index links; server-built advisory and index URLs
     airport-directory/
       airport-directory.ts              # NASR directory lookup (name, place, ARTCC, coordinates) and ICAO → FAA crosswalk
@@ -278,7 +279,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run publish-mcp` | Publish `server.json` to the MCP Registry (release step) |
 | `bun run refresh:airports` | Regenerate the NASR airport directory from the current FAA cycle (maintenance; needs network and the system `unzip`). `-- --zip <path>` reads an already-downloaded `APT_CSV.zip` |
 
-Keep `fast-check` on 4.x while `@cyanheads/mcp-ts-core` declares the optional peer `^4.9.0`. Check `npm ls fast-check` after dependency updates.
+Keep `@opentelemetry/api` in `devDependencies` at the framework's dependency range so the framework and OpenTelemetry SDK load the same version.
 
 **CI is one file.** `.github/workflows/codeql.yml` (scaffolded) is the only GitHub Actions workflow: CodeQL is GitHub-owned end to end, and the file runs only while the repo's CodeQL *default setup* is turned off. Verification — `devcheck`, tests, the release gates — runs locally; don't add a workflow that re-runs it.
 
@@ -343,7 +344,7 @@ import { getNasStatusService } from '@/services/nas-status/nas-status-service.js
 ## Checklist
 
 - [ ] Zod schemas: all fields have `.describe()` and use JSON-Schema-serializable types. Input transforms list as their input type. Output transforms are unsupported.
-- [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). When regex/length constraints matter, use `z.union([z.literal(''), z.string().regex(...).describe(...)])` — literal variants are exempt from `describe-on-fields`.
+- [ ] Guard empty inner values from form-based clients with `if (input.obj?.field && ...)`. Declare regex and length constraints directly on optional fields. On a `readOnlyHint: true` tool the framework treats a rejected `''` as unset. On a tool that writes, use the `blankAsUnset` helper from `add-tool`.
 - [ ] JSDoc `@fileoverview` + `@module` on every file
 - [ ] `ctx.log` for request-scoped logging; shared single-flight fetches log through `logger` with a `RequestContext`
 - [ ] Handlers throw on failure — error factories or plain `Error`, no try/catch

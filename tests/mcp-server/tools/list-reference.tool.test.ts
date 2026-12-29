@@ -189,6 +189,35 @@ describe('static topics', () => {
     }
   });
 
+  it('distinguishes the advisory window from the program and explicitly dated plan items', async () => {
+    const result = await run('identifiers');
+    const formats: { identifier: string; format: string }[] =
+      structured(result).identifiers.formats;
+    for (const [name, terms] of [
+      ['Advisory effective time', ['notice', 'GROUND STOP PERIOD', 'CNX PERIOD', 'effectiveEnd']],
+      ['Operations-plan time', ['timeDate', 'eventStart', 'undated']],
+    ] as const) {
+      const format = formats.find((entry) => entry.identifier === name)?.format;
+      for (const term of terms) {
+        expect(format).toContain(term);
+        expect(contentText(result)).toContain(term);
+      }
+    }
+  });
+
+  it('explains when a deicing entry expires on both surfaces', async () => {
+    const result = await run('event_types');
+    const deicing = structured(result).eventTypes.find(
+      (entry: { eventType: string }) => entry.eventType === 'deicing',
+    );
+    for (const term of ['expiresAt', 'endTime', 'updatedAt']) {
+      expect(deicing.keyFields.join(' ')).toContain(term);
+      expect(contentText(result)).toContain(term);
+    }
+    expect(deicing.meaning).toContain('entry expires');
+    expect(contentText(result)).toContain('entry expires');
+  });
+
   it('identifiers directs range callers to the date on the advisory row', async () => {
     const result = await run('identifiers');
     const advisory = structured(result).identifiers.formats.find(

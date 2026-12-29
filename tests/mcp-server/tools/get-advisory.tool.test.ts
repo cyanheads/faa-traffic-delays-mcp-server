@@ -232,6 +232,31 @@ describe('found advisory', () => {
     }
   });
 
+  it('labels the notice separately from the cancellation period in the FAA text', async () => {
+    services.dispose();
+    const text = 'GS CNX PERIOD: 03/1803Z - 03/1943Z';
+    setup({
+      [advisoryUrl(62, '12032026')]: () =>
+        htmlResponse(
+          advisoryPage(
+            text,
+            'ATCSCC ADVZY 062 TEB/ZNY 12/03/2026 CDM GROUND STOP CNX',
+            '<TR><TD class=nam>EFFECTIVE TIME:</TD><TD class=val>031807-032043</TD></TR>',
+          ),
+        ),
+    });
+
+    const result = await run({ advisory_number: 62, date: '2026-12-03' });
+    expect(structured(result)).toMatchObject({
+      effectiveTime: '031807-032043',
+      effectiveStart: '2026-12-03T18:07:00Z',
+      effectiveEnd: '2026-12-03T20:43:00Z',
+      text,
+    });
+    expect(contentText(result)).toContain('**Advisory effective:** 031807-032043');
+    expect(contentText(result)).toContain(text);
+  });
+
   it('returns a GDP dated 2026-11-02 with its effective period and signature in ISO 8601, on both surfaces', async () => {
     services.dispose();
     setup({
@@ -255,7 +280,7 @@ describe('found advisory', () => {
       sentAt: '2026-11-02T23:58:00Z',
     });
     expect(contentText(result)).toContain(
-      '**Effective:** 022356-030459 (2026-11-02T23:56:00Z to 2026-11-03T04:59:00Z) · **Sent:** 2026-11-02T23:58:00Z',
+      '**Advisory effective:** 022356-030459 (2026-11-02T23:56:00Z to 2026-11-03T04:59:00Z) · **Sent:** 2026-11-02T23:58:00Z',
     );
   });
 
@@ -280,7 +305,9 @@ describe('found advisory', () => {
       expect(data).not.toHaveProperty(key);
     }
     const text = contentText(result);
-    expect(text).toContain('**Subject:** CDM GROUND DELAY PROGRAM\n**Effective:** 022400-030459\n');
+    expect(text).toContain(
+      '**Subject:** CDM GROUND DELAY PROGRAM\n**Advisory effective:** 022400-030459\n',
+    );
     expect(text).not.toContain('**Sent:**');
   });
 
@@ -293,7 +320,7 @@ describe('found advisory', () => {
       `**Found:** yes · **URL:** ${GDP_URL}`,
       '**Title:** ATCSCC ADVZY 003 SEA/ZSE 09/30/2026 CDM GROUND DELAY PROGRAM',
       '**Control element:** SEA/ZSE · **Subject:** CDM GROUND DELAY PROGRAM',
-      '**Effective:** 300016-300659 (2026-09-30T00:16:00Z to 2026-09-30T06:59:00Z) · **Sent:** 2026-09-30T00:17:00Z',
+      '**Advisory effective:** 300016-300659 (2026-09-30T00:16:00Z to 2026-09-30T06:59:00Z) · **Sent:** 2026-09-30T00:17:00Z',
     ].join('\n');
 
     expect(await run({ advisory_number: 3, date: '2026-09-30' })).toEqual({
@@ -331,7 +358,7 @@ describe('found advisory', () => {
       sentAt: '2026-09-29T23:53:00Z',
     });
     expect(contentText(result)).toContain(
-      '**Control element:** DCC · **Subject:** OPERATIONS PLAN\n**Effective:** 292353-301159 (2026-09-29T23:53:00Z to 2026-09-30T11:59:00Z) · **Sent:** 2026-09-29T23:53:00Z\n',
+      '**Control element:** DCC · **Subject:** OPERATIONS PLAN\n**Advisory effective:** 292353-301159 (2026-09-29T23:53:00Z to 2026-09-30T11:59:00Z) · **Sent:** 2026-09-29T23:53:00Z\n',
     );
     expect(structured(result).text).toContain('26/09/29 23:53  DCCOPS.lxstn35');
   });
@@ -539,7 +566,7 @@ describe('format', () => {
     );
     expect(text).toContain('**Control element:** SEA/ZSE · **Subject:** CDM GROUND DELAY PROGRAM');
     expect(text).toContain(
-      `**Effective:** 300016-300659 (${structured(result).effectiveStart} to ${structured(result).effectiveEnd}) · **Sent:** ${structured(result).sentAt}`,
+      `**Advisory effective:** 300016-300659 (${structured(result).effectiveStart} to ${structured(result).effectiveEnd}) · **Sent:** ${structured(result).sentAt}`,
     );
     expect(text).toContain('```text\nCTL ELEMENT: SEA');
     expect(text).toContain(structured(result).text as string);
@@ -586,7 +613,7 @@ describe('format', () => {
     expect(text).toContain(
       '**Subject:** !\\[x\\](https://evil.example/p?q=1) \\<img src=x onerror=alert(1)> \\&#27;\\[2J \\&#x202E;GDP',
     );
-    expect(text).toContain('**Effective:** \\[here\\](https://evil.example)\\[31m');
+    expect(text).toContain('**Advisory effective:** \\[here\\](https://evil.example)\\[31m');
     expect(text).not.toMatch(/(?<!\\)[[\]<]/);
     expect(text).not.toMatch(/[\u{1B}\u{202E}]/u);
     expect(structured(result)).toMatchObject({

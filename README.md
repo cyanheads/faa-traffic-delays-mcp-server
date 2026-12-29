@@ -7,7 +7,7 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.5.0-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/faa-traffic-delays-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/faa-traffic-delays-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/faa-traffic-delays-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.5.0-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/faa-traffic-delays-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.6.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/faa-traffic-delays-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/faa-traffic-delays-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.5.0-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -37,7 +37,7 @@ Live US air traffic status from the FAA Command Center, the source behind [nasst
 |:---|:---|
 | `faa_delays_get_airport_status` | Current status of up to 25 distinct US airports per call, with the remainder named: ground stops, delay programs, delays, closures, deicing, runway configuration, and the programs the operations plan names for each |
 | `faa_delays_list_active_events` | Every active event across the National Airspace System, Airspace Flow Programs included, sorted by severity with per-type counts |
-| `faa_delays_get_operations_plan` | The Command Center's operations plan: programs and initiatives expected later today, with planned time, likelihood, and the advisory’s send time when available |
+| `faa_delays_get_operations_plan` | The Command Center's planned programs, times and likelihoods, advisory send time, event window, constraints and runway/equipment reports |
 | `faa_delays_get_advisory` | Full text of one ATCSCC advisory by number and UTC date: program rate, scope, comments, and the plan's constraints |
 | `faa_delays_list_advisories` | ATCSCC advisories for one UTC date or up to 20 consecutive dates, newest first, including proposed, revised and canceled programs, reroutes, and the operations plan |
 | `faa_delays_list_reference` | Decode event types, traffic-management terms, ARTCC codes, the FAA pacing airports, and identifier formats |
@@ -52,6 +52,7 @@ Live US air traffic status from the FAA Command Center, the source behind [nasst
 
 - `airports`: 1–100 codes, each a 3-character FAA identifier (`SEA`) or ICAO code (`KSEA`, `PHNL`), as an array or comma-separated string. An unknown code fails the whole call as `unknown_airport`. Only the first 25 distinct airports are processed (`cap: 25`); `processedCount` and `omittedAirports` give the remainder to pass in the next call
 - One row per airport, in request order: `status` (`closed`, `ground_stop`, `ground_delay_program`, `delays`, `restrictions_only`, `no_active_events`), `listedInFeed`, `airportName`, `artcc`, coordinates, and each active event (`groundStop`, `groundDelayProgram` with a per-15-minute `delayProfile`, `arrivalDelay` / `departureDelay`, `closure` and `closureNotam` with their NOTAM text, `deicing`). A full closure in effect sets `closed` even when the FAA files it under `closureNotam`. A restriction limited to named traffic keeps its narrower scope. A closure the NOTAM schedules `DLY HHMM-HHMM` carries `dailyWindowUtc` and `inEffect`; outside its window it does not set `status` to `closed`
+- `deicing.startedAt` marks the start, `updatedAt` the last FAA update and `expiresAt` the expiration of the FAA entry. Deicing may continue past that time.
 - `runwayConfiguration` (runways and `arrivalRatePerHour`) appears only for airports the feed lists. PHX reports `timezone: "America/Phoenix"` with `reportedTimezone: "US/Mountain"`
 - `plannedPrograms`: the operations plan's terminal items naming the airport, with the plan's `advisory`; `[]` when the plan names it nowhere (not an all-clear), absent when the plan could not be read
 - For a quiet airport, look for programs that already ended. Call `faa_delays_list_advisories` with the airport as `control_element`, yesterday’s UTC date as `start_date` and today’s as `end_date`.
@@ -61,6 +62,7 @@ Live US air traffic status from the FAA Command Center, the source behind [nasst
 ### `faa_delays_list_active_events` <sub>tool</sub>
 
 - Optional `event_types` filter over `ground_stop`, `ground_delay_program`, `airspace_flow_program`, `arrival_delay`, `departure_delay`, `airport_closure`, `closure_notam`, `deicing` (aliases `gs`, `gdp`, `afp`). Rows are sorted by severity, with `reason`, delay figures, times, and an `advisory` reference where the FAA links one; closure rows carry the NOTAM as `closureText`, plus `dailyWindowUtc` and `inEffect` for a daily schedule
+- On a `deicing` row, `endTime` is when the FAA entry expires. `updatedAt` is the last update to that entry.
 - `totalActive` and `countsByType` cover the whole feed before the filter. `airspace_flow_program` rows carry `afp` detail (constrained area, filters, altitudes, delay profile)
 - `enRouteFeed` (`ok`, `unavailable`, `format_changed`) says whether Airspace Flow Programs were read; if they can't be, they are omitted with a `notice` unless they were the only type requested
 
@@ -68,10 +70,10 @@ Live US air traffic status from the FAA Command Center, the source behind [nasst
 
 ### `faa_delays_get_operations_plan` <sub>tool</sub>
 
-- With no input, returns `terminalPlanned` and `enRoutePlanned`. Each item carries `text` and, when available, `likelihood` (`possible`, `probable`, `expected`), `timeQualifier` (`after`, `until`, `by`, `between`) and `timeUtc` (no date). A clock such as `AFTER 0200` gives `after` and `0200` whether it appears in the FAA’s time field or in the event text.
+- With no input, returns `terminalPlanned` and `enRoutePlanned`. Each item carries `text` and, when available, `likelihood` (`possible`, `probable`, `expected`), `timeQualifier` (`after`, `until`, `by`, `between`) and `timeUtc`. A wrapped likelihood stays with its program. `AFTER 22/0200` in a December 21 plan gives `after`, `0200` and a `timeDate` of December 22 whether the clock appears in the FAA time field or in the event text. `AFTER 0200` alone leaves the day unknown.
 - Terminal items also carry `airports`, the FAA identifiers they name (`SEA/BFI` → `SEA`, `BFI`), absent when they name none, such as a metro area or an ARTCC
-- `airspaceFlowProgramsPlanned` lists the linked advisory's planned Airspace Flow Programs in FAA wording and order. An empty list means the FAA explicitly printed `NONE`. An absent field means the section was unavailable.
-- `sentAt` dates the linked advisory in UTC. A missing link, unreadable page, or missing send time leaves the field absent with a notice. `advisory` opens the full text with `faa_delays_get_advisory`, including the EVENT TIME that dates the planned items.
+- The linked advisory supplies `terminalConstraints`, `enRouteConstraints`, `runwayEquipmentReports` and `airspaceFlowProgramsPlanned` in printed order. Each list is independent. `[]` means the FAA printed `NONE` alone. A missing section is omitted with a notice.
+- `sentAt` dates the advisory. `eventTime` is its printed window and `eventStart` the resolved UTC start. The window cannot date an individual item. A missing link or unreadable page leaves the feed results available with a notice. Use `advisory` with `faa_delays_get_advisory` for the full text.
 - `announcements` lists current ATCSCC announcements and is omitted with a notice if unreadable.
 
 ---
@@ -80,6 +82,7 @@ Live US air traffic status from the FAA Command Center, the source behind [nasst
 
 - `advisory_number` (1–999) and `date` (UTC, `YYYY-MM-DD`; `MM/DD/YYYY` accepted), taken from a `faa_delays_list_advisories` row or an `advisory` reference. Numbers restart at 1 each UTC day; past advisories stay readable
 - Returns `title`, `controlElement`, `subject`, `effectiveTime` as printed (`DDHHMM-DDHHMM`) with its `effectiveStart` and `effectiveEnd` in ISO 8601 UTC, `sentAt` in ISO 8601 UTC, and the full `text`. An unknown number returns `found: false` with `guidance` pointing to `faa_delays_list_advisories`
+- `effectiveStart` and `effectiveEnd` describe the advisory notice. Read `GROUND STOP PERIOD`, `CUMULATIVE PROGRAM PERIOD` or the applicable `CNX PERIOD` in `text` for the program or cancellation window. The end of a cancellation notice does not establish when the program stopped.
 - The fenced text preserves FAA tab stops. The server retries a `No message.` placeholder and caches only a recovered advisory. An unreadable advisory can return `advisory_service_unavailable` or `advisory_contract_changed`.
 
 ---
@@ -89,8 +92,8 @@ Live US air traffic status from the FAA Command Center, the source behind [nasst
 - Use `date` for one UTC date (default today) or `start_date` and `end_date` together for up to 20 days, inclusive. All accept `YYYY-MM-DD`, `MM/DD/YYYY` or `M/D/YYYY` through tomorrow UTC.
 - Narrow by `categories` (`ground_stop`, `ground_delay_program`, `airspace_flow_program`, `ctop`, `route`, `other`, with aliases `gs`, `gdp`, `afp`) and `control_element` (FAA or ICAO airport code, ARTCC, facility pair or `DCC`). As with `event_types`, blanks leave the filter unset and commas alone are invalid.
 - `query` matches a literal substring in each control element, subject and details line separately. For reroute cancellations it also checks the first nonblank line of the advisory. `FCAP93` finds an AFP by its control element. The search ignores case and diacritics, collapses whitespace and treats curly quotes and common dash variants like their keyboard equivalents. `appliedQuery` keeps the trimmed original. A query made only of combining marks and spaces is invalid.
-- Filters apply before paging across all dates, newest first. Pass `nextOffset` as `offset` with the same filters. `limit` defaults to 50. Use 999 for a whole day or a larger value for a range. A search with no matches returns an empty list and a `notice`. Each row carries its own `number` and `date` for `faa_delays_get_advisory`, plus `controlElement`, `subject`, `details` and `sentAt` when available.
-- For a range, `date` is the requested `endDate`. `startDate`, `daysRead` and `daysUnavailable` show the span and index coverage. A day with an empty index counts as read. Check `notice` for missing indexes, skipped rows or unverified cancellations. Under load, cancellation checks yield to index and individual advisory reads. When `partial` is true, `totalCount` counts known matches only. Retry from offset 0 when coverage changes.
+- Filters apply before paging across all dates, newest first. Pass `nextOffset` as `offset` with the same filters. `limit` defaults to 50. A search with no matches returns an empty list and a `notice`. Each row carries its own `number` and `date` for `faa_delays_get_advisory`, plus `controlElement`, `subject`, `details` and `sentAt` when available. Identical resends count once. `sentAt` gives the earliest known send and `resentAt` lists distinct later sends in time order. The page signature may match either.
+- For a range, `date` is the requested `endDate`. `startDate`, `daysRead` and `daysUnavailable` show the span and index coverage. A day with an empty index counts as read. Check `notice` for missing indexes, skipped rows or unverified cancellations. Under load, cancellation checks yield to index and individual advisory reads. When `partial` is true, `totalCount` counts known matches only. The notice groups gaps by cause. For transient failures, wait the `retryAfter` seconds when supplied or follow the notice's estimate. Restart at offset 0 with the same filters when coverage changes.
 
 ---
 
@@ -202,7 +205,7 @@ MCP_TRANSPORT_TYPE=http MCP_HTTP_PORT=3010 bun run start:http
 
 ### Prerequisites
 
-- [Bun v1.4.4](https://bun.sh/) or higher (or Node.js v24+).
+- [Bun v1.5.0](https://bun.sh/) or higher (or Node.js v24+).
 - No API key or account: the FAA feeds are public.
 
 ### Installation

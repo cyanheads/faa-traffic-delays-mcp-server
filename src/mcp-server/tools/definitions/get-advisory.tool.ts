@@ -72,25 +72,25 @@ export const getAdvisory = tool('faa_delays_get_advisory', {
       .string()
       .optional()
       .describe(
-        'Effective period as the FAA prints it, DDHHMM-DDHHMM in UTC (day of month, hour, minute); effectiveStart and effectiveEnd give it as ISO 8601.',
+        'How long the advisory notice stands, printed as DDHHMM-DDHHMM UTC (day of month, hour, minute). For program hours, read the GROUND STOP PERIOD, CUMULATIVE PROGRAM PERIOD or CNX PERIOD line in text when present.',
       ),
     effectiveStart: z
       .string()
       .optional()
       .describe(
-        'Start of the effective period, ISO 8601 UTC: the date nearest the advisory date with the printed start day of month (previous, same, or next month). Absent when effectiveTime is absent or names no real time.',
+        'Start of the advisory notice in ISO 8601 UTC. Uses the date nearest the advisory date with the printed start day of month (previous, same, or next month). Absent when the printed period cannot be resolved.',
       ),
     effectiveEnd: z
       .string()
       .optional()
       .describe(
-        'End of the effective period, ISO 8601 UTC: the first date at or after effectiveStart with the printed end day of month, in its month or the next. Present with effectiveStart.',
+        'End of the advisory notice in ISO 8601 UTC. On a cancellation this does not establish when the program ended. Uses the first date at or after effectiveStart with the printed end day of month, in its month or the next. Present with effectiveStart.',
       ),
     sentAt: z
       .string()
       .optional()
       .describe(
-        'When the advisory was signed, ISO 8601 UTC, as faa_delays_list_advisories gives its send time. Absent when the page prints no signature or it names no real minute.',
+        'When the advisory was signed, ISO 8601 UTC, which can differ from the first send in faa_delays_list_advisories when a notice was resent. Absent when the page prints no signature or it names no real minute.',
       ),
     text: z.string().optional().describe('Full advisory text (FAA-authored).'),
     guidance: z
@@ -195,7 +195,7 @@ export const getAdvisory = tool('faa_delays_get_advisory', {
         ? ` (${result.effectiveStart} to ${result.effectiveEnd})`
         : '';
     const times = [
-      result.effectiveTime && `**Effective:** ${inline(result.effectiveTime)}${period}`,
+      result.effectiveTime && `**Advisory effective:** ${inline(result.effectiveTime)}${period}`,
       result.sentAt && `**Sent:** ${result.sentAt}`,
     ].filter(Boolean);
     if (times.length > 0) lines.push(times.join(' · '));
