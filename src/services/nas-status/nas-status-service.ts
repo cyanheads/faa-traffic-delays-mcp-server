@@ -110,7 +110,7 @@ export class NasStatusService implements Disposable {
     feed: Feed,
     ttlMs: number,
     ctx: Context,
-    parse: (body: unknown, report: ParseReporter) => T,
+    parse: (body: unknown, report: ParseReporter, fetchedAt: string) => T,
   ): Promise<FeedSnapshot<T>> {
     return this.cache.get(
       feed,
@@ -124,7 +124,13 @@ export class NasStatusService implements Disposable {
         const parsed = await this.client.request({
           context: logContext,
           operation: feedName(feed),
-          parse: (text) => parse(parseJson(text, feed), this.reporter(logContext)),
+          parse: (text) => {
+            const fetchedAt = new Date(this.now()).toISOString();
+            return {
+              ...parse(parseJson(text, feed), this.reporter(logContext), fetchedAt),
+              fetchedAt,
+            };
+          },
           url: `${BASE_URL}${feed}`,
         });
         if (parsed.skippedRows > 0) {
@@ -133,7 +139,7 @@ export class NasStatusService implements Disposable {
             withExtra(logContext, { feed, skippedRows: parsed.skippedRows }),
           );
         }
-        return { ttlMs, value: { ...parsed, fetchedAt: new Date(this.now()).toISOString() } };
+        return { ttlMs, value: parsed };
       },
       ctx.signal,
     );

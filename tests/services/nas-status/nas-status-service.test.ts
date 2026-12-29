@@ -61,6 +61,30 @@ describe('NasStatusService', () => {
   });
 
   describe('requests', () => {
+    it('dates an unlinked plan at receipt and keeps that date with the cached snapshot', async () => {
+      const clock = createClock('2026-12-31T23:59:59Z');
+      service = makeService(
+        feedHarness({
+          'operations-plan': () => {
+            clock.advance(1000);
+            return Response.json({
+              terminalPlanned: [{ time: 'BY 16/0300', event: 'MEM GROUND STOP' }],
+            });
+          },
+        }),
+        clock,
+      ).service;
+      const plan = await service.getOperationsPlan(createMockContext());
+      expect(plan.fetchedAt).toBe('2027-01-01T00:00:00.000Z');
+      expect(plan.terminalPlanned[0]).toMatchObject({
+        timeDate: '2027-01-16',
+        timeQualifier: 'by',
+        timeUtc: '0300',
+      });
+      clock.advance(1000);
+      expect(await service.getOperationsPlan(createMockContext())).toEqual(plan);
+    });
+
     it.each([
       ['getAirportEvents', 'airport-events'],
       ['getEnrouteEvents', 'enroute-events'],

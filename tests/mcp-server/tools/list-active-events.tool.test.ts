@@ -331,6 +331,36 @@ describe('results', () => {
     ]);
   });
 
+  it('shows deicing entry expiration and update without claiming deicing ends then', async () => {
+    services.dispose();
+    const eventTime = '2026-12-28T17:45:00Z';
+    const expTime = '2026-12-29T07:59:59Z';
+    const updatedAt = '2026-12-28T18:05:27Z';
+    setup({
+      'airport-events': [
+        { airportId: 'MSP', deicing: { eventTime, expTime, updatedAt } },
+        { airportId: 'ORD', deicing: { expTime } },
+      ],
+    });
+    const result = await run({ event_types: ['deicing'] });
+    const events = structured(result).events;
+    expect(events.find((event) => event.location === 'MSP')).toMatchObject({
+      startTime: eventTime,
+      endTime: expTime,
+      updatedAt,
+    });
+    expect(events.find((event) => event.location === 'ORD')).toEqual({
+      eventType: 'deicing',
+      location: 'ORD',
+      endTime: expTime,
+    });
+    const text = contentText(result);
+    expect(text).toContain(eventTime);
+    expect(text.split(`Entry expires: ${expTime}`)).toHaveLength(3);
+    expect(text).toContain(`Updated: ${updatedAt}`);
+    expect(text).not.toContain('end not reported');
+  });
+
   it('maps GDP, delay band, closure, NOTAM, deicing, and AFP fields', async () => {
     const { events } = structured(await run());
     const byKey = new Map(events.map((event) => [`${event.eventType}:${event.location}`, event]));

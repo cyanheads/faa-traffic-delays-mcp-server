@@ -9,6 +9,7 @@
 import { serializationError } from '@cyanheads/mcp-ts-core/errors';
 import { isRecord } from '@cyanheads/mcp-ts-core/utils';
 import { parseAdvisoryLink } from '@/services/advisory/advisory-ref.js';
+import { nearestUtcMinute } from '@/services/advisory/advisory-service.js';
 import { resolveAirportCode } from '@/services/airport-directory/airport-directory.js';
 import type {
   AirportEvents,
@@ -514,6 +515,8 @@ export function parseAirportEvents(body: unknown, report: ParseReporter): FeedRo
     const config = f.object('airportConfig', true);
     const deicing = f.object('deicing', true);
     const deicingStartedAt = deicing?.string('eventTime');
+    const deicingExpiresAt = deicing?.string('expTime');
+    const deicingUpdatedAt = deicing?.string('updatedAt');
     return {
       airportId,
       ...(airportName && { airportName }),
@@ -525,7 +528,13 @@ export function parseAirportEvents(body: unknown, report: ParseReporter): FeedRo
       ...(departureDelay && { departureDelay: parseDelayBand(departureDelay) }),
       ...(closure && { closure: parseClosure(closure) }),
       ...(freeForm && { closureNotam: parseClosure(freeForm) }),
-      ...(deicing && { deicing: deicingStartedAt ? { startedAt: deicingStartedAt } : {} }),
+      ...(deicing && {
+        deicing: {
+          ...(deicingStartedAt && { startedAt: deicingStartedAt }),
+          ...(deicingExpiresAt && { expiresAt: deicingExpiresAt }),
+          ...(deicingUpdatedAt && { updatedAt: deicingUpdatedAt }),
+        },
+      }),
       ...(config && { runwayConfiguration: parseRunwayConfiguration(config) }),
     };
   });
@@ -623,11 +632,16 @@ export function parseEnrouteEvents(
   });
 }
 
-const QUALIFIER_PATTERN = /^(AFTER|UNTIL|BY|BETWEEN)\s+(\d{4})/i;
+const QUALIFIER_PATTERN =
+  /^(AFTER|UNTIL|BY|BETWEEN)\s+(?:(0[1-9]|[12]\d|3[01])\/((?:[01]\d|2[0-3])[0-5]\d)(?=\s|$)|(\d{4}))/i;
 const LIKELIHOODS: ReadonlySet<string> = new Set(['possible', 'probable', 'expected']);
 
 /** `"AFTER 1600\t-BOS GROUND STOP/DELAY PROGRAM EXPECTED"` → text, qualifier, HHMM, likelihood. */
-export function parsePlannedEvent(event: string, time: string | undefined): PlannedItem {
+export function parsePlannedEvent(
+  event: string,
+  time: string | undefined,
+  anchorDate?: string,
+): PlannedItem {
   const text = event
     .replace(/\t+\s*-?\s*/g, ' ')
     .replace(/^\s*-\s*/, '')
@@ -639,12 +653,24 @@ export function parsePlannedEvent(event: string, time: string | undefined): Plan
   const separate = match && match[0] === clock ? match : undefined;
   const qualifier = separate ?? QUALIFIER_PATTERN.exec(text);
   const timeQualifier = qualifier?.[1]?.toLowerCase() as TimeQualifier | undefined;
-  const timeUtc = separate?.[2] || clock || qualifier?.[2];
+  const selected = clock ? separate : qualifier;
+  const timeUtc = selected?.[3] ?? selected?.[4] ?? clock;
+  const day = selected?.[2];
+  const timeDate =
+    day && timeUtc && anchorDate
+      ? nearestUtcMinute(
+          anchorDate,
+          Number(day),
+          Number(timeUtc.slice(0, 2)),
+          Number(timeUtc.slice(2)),
+        )?.slice(0, 10)
+      : undefined;
   const lastWord = text.split(/\s+/).at(-1)?.toLowerCase();
   const likelihood = lastWord && LIKELIHOODS.has(lastWord) ? (lastWord as Likelihood) : undefined;
   return {
     text,
     ...(timeQualifier && { timeQualifier }),
+    ...(timeDate && { timeDate }),
     ...(timeUtc && { timeUtc }),
     ...(likelihood && { likelihood }),
   };
@@ -663,8 +689,9 @@ const GROUND_WORD = /^GROUND\b/;
 export function parseTerminalPlannedEvent(
   event: string,
   time: string | undefined,
+  anchorDate?: string,
 ): TerminalPlannedItem {
-  const item = parsePlannedEvent(event, time);
+  const item = parsePlannedEvent(event, time, anchorDate);
   // A qualifier in the separate time field leaves the airport group first in the event.
   const skip = QUALIFIER_PATTERN.test(item.text) ? 2 : 0;
   const [group = '', next = ''] = item.text.split(/\s+/, skip + 2).slice(skip);
@@ -678,7 +705,8 @@ export function parseTerminalPlannedEvent(
 function parsePlannedList<T extends PlannedItem>(
   f: Fields,
   key: 'terminalPlanned' | 'enRoutePlanned',
-  parseItem: (event: string, time: string | undefined) => T,
+  parseItem: (event: string, time: string | undefined, anchorDate?: string) => T,
+  anchorDate: string | undefined,
 ): FeedRows<T> {
   const value = f.raw(key);
   if (value === undefined) return { rows: [], skippedRows: 0 };
@@ -689,11 +717,35 @@ function parsePlannedList<T extends PlannedItem>(
   }
   const rows: T[] = [];
   let skippedRows = 0;
+  let previous: { event: string; time: string | undefined } | undefined;
   for (const item of value) {
     const row = isRecord(item) ? f.sub(`${key}[]`, item) : undefined;
     const event = row?.string('event');
-    if (row && event) rows.push(parseItem(event, row.string('time')));
-    else skippedRows++;
+    if (!row || !event) {
+      skippedRows++;
+      previous = undefined;
+      continue;
+    }
+    const time = row.string('time');
+    // A malformed time is unknown, not evidence that the row is untimed.
+    const rawTime = row.raw('time');
+    if (
+      previous &&
+      !time &&
+      (rawTime === undefined || typeof rawTime === 'string') &&
+      LIKELIHOODS.has(event.trim().toLowerCase())
+    ) {
+      rows[rows.length - 1] = parseItem(
+        `${previous.event.trimEnd()} ${event.trim()}`,
+        previous.time,
+        anchorDate,
+      );
+      previous = undefined;
+      continue;
+    }
+    const parsed = parseItem(event, time, anchorDate);
+    rows.push(parsed);
+    previous = parsed.text && !parsed.likelihood ? { event, time } : undefined;
   }
   if (value.length > 0 && rows.length === 0) {
     throw feedContractChanged(
@@ -708,6 +760,7 @@ function parsePlannedList<T extends PlannedItem>(
 export function parseOperationsPlan(
   body: unknown,
   report: ParseReporter,
+  fetchedAt?: string,
 ): OperationsPlan & { skippedRows: number } {
   if (
     !isRecord(body) ||
@@ -721,8 +774,9 @@ export function parseOperationsPlan(
   const unreadableSections = new Set<string>();
   const f = new Fields(body, 'operations-plan', report, unreadableSections);
   const advisory = parseAdvisoryLink(f.string('link'));
-  const terminal = parsePlannedList(f, 'terminalPlanned', parseTerminalPlannedEvent);
-  const enRoute = parsePlannedList(f, 'enRoutePlanned', parsePlannedEvent);
+  const anchorDate = advisory?.date ?? fetchedAt?.slice(0, 10);
+  const terminal = parsePlannedList(f, 'terminalPlanned', parseTerminalPlannedEvent, anchorDate);
+  const enRoute = parsePlannedList(f, 'enRoutePlanned', parsePlannedEvent, anchorDate);
   return {
     enRoutePlanned: enRoute.rows,
     skippedRows: terminal.skippedRows + enRoute.skippedRows,

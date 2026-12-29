@@ -1,7 +1,7 @@
 /**
  * @fileoverview faa_delays_get_operations_plan — the ATCSCC operations plan: terminal and en-route
- * programs the FAA expects later in the day, each with its planned UTC time and stated likelihood,
- * plus planned Airspace Flow Programs and the send time from the plan advisory, and current
+ * programs with their planned UTC times and stated likelihoods,
+ * plus the event window, constraints, runway reports and planned AFPs from the advisory, and current
  * Command Center announcements.
  * @module mcp-server/tools/definitions/get-operations-plan
  */
@@ -9,9 +9,10 @@
 import { type Context, tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import type { AdvisoryRef } from '@/services/advisory/advisory-ref.js';
-import { getAdvisoryService } from '@/services/advisory/advisory-service.js';
+import { type AdvisoryPage, getAdvisoryService } from '@/services/advisory/advisory-service.js';
+import { parsePlanAdvisory } from '@/services/advisory/plan-advisory.js';
 import { getNasStatusService } from '@/services/nas-status/nas-status-service.js';
-import { advisoryLine, blockquote, fenced } from '../format-helpers.js';
+import { advisoryLine, blockquote, fenced, inline } from '../format-helpers.js';
 import { skippedRowsNotice, unreadableSectionsNotice } from '../notices.js';
 import { AdvisoryRefSchema, PlannedItemSchema, plannedMeta } from '../schemas.js';
 
@@ -26,6 +27,14 @@ const TerminalPlannedItemSchema = PlannedItemSchema.extend({
 
 type TerminalPlannedItem = z.infer<typeof TerminalPlannedItemSchema>;
 
+const planSection = (label: string) =>
+  z
+    .array(z.string().describe('One printed line from the FAA plan advisory.'))
+    .optional()
+    .describe(
+      `${label} in FAA wording and order. An empty array means the FAA explicitly reports NONE. Absent when the linked advisory or this section could not be read.`,
+    );
+
 const ADVISORY_READ_FAILURES: ReadonlySet<unknown> = new Set([
   'advisory_service_unavailable',
   'advisory_contract_changed',
@@ -34,80 +43,56 @@ const ADVISORY_READ_FAILURES: ReadonlySet<unknown> = new Set([
   'retry_deadline_exceeded',
 ]);
 
-const PLANNED_AFP_HEADING = /^AIRSPACE FLOW PROGRAM(?:\(S\)|S)?[ \t]+PLANNED[ \t]*:$/i;
-const PLAN_SECTION_HEADING = /^[A-Z][A-Z0-9 /&(),.'_-]*:$/i;
-const PLAN_FOOTER =
-  /^(?:NEXT PLANNING WEBINAR[ \t]*:|\d{6}-\d{6}$|\d{2}\/\d{2}\/\d{2}[ \t]+\d{2}:\d{2}\b)/i;
+const ADVISORY_FIELDS =
+  'Plan send time, event window, terminal and en-route constraints, runway/equipment reports and planned Airspace Flow Programs';
 
-/** Reads one section of FAA plan text, using section headings and footer lines as boundaries. */
-function readPlannedAirspaceFlowPrograms(text: string): string[] | undefined {
-  const lines = text.split(/\r\n?|\n/);
-  const heading = lines.findIndex((line) => PLANNED_AFP_HEADING.test(line.trim()));
-  if (heading < 0) return undefined;
-
-  const programs: string[] = [];
-  for (const line of lines.slice(heading + 1)) {
-    const trimmed = line.trim();
-    if (PLAN_SECTION_HEADING.test(trimmed) || PLAN_FOOTER.test(trimmed)) break;
-    if (trimmed) programs.push(line);
-  }
-  if (programs.length === 0) return undefined;
-  if (programs.some((line) => /^NONE$/i.test(line.trim()))) {
-    return programs.length === 1 ? [] : undefined;
-  }
-  return programs;
-}
-
-async function readPlanAdvisory(
-  advisory: AdvisoryRef,
-  ctx: Context,
-): Promise<{ sentAt?: string; airspaceFlowProgramsPlanned?: string[]; advisoryNotices: string[] }> {
+async function readPlanAdvisory(advisory: AdvisoryRef, ctx: Context, notices: string[]) {
   const reference = `ADVZY ${advisory.number} (${advisory.date})`;
+  let page: AdvisoryPage;
   try {
-    const page = await getAdvisoryService().getAdvisory(advisory.number, advisory.date, ctx);
-    if (!page.found) {
-      return {
-        advisoryNotices: [
-          `Plan send time and planned Airspace Flow Programs are unavailable because the FAA advisories database has no page for ${reference}.`,
-        ],
-      };
-    }
-    const airspaceFlowProgramsPlanned =
-      page.text === undefined ? undefined : readPlannedAirspaceFlowPrograms(page.text);
-    const advisoryNotices: string[] = [];
-    if (!page.sentAt) {
-      advisoryNotices.push(
-        `Plan send time is unavailable because FAA advisory ${reference} has no readable signature.`,
-      );
-    }
-    if (!airspaceFlowProgramsPlanned) {
-      advisoryNotices.push(
-        `FAA advisory ${reference} has no readable planned Airspace Flow Program section.`,
-      );
-    }
-    return {
-      ...(page.sentAt !== undefined && { sentAt: page.sentAt }),
-      ...(airspaceFlowProgramsPlanned !== undefined && { airspaceFlowProgramsPlanned }),
-      advisoryNotices,
-    };
+    page = await getAdvisoryService().getAdvisory(advisory.number, advisory.date, ctx);
   } catch (error) {
     if (ctx.signal.aborted || !(error instanceof McpError)) throw error;
     const reason = error.data?.reason;
     if (!ADVISORY_READ_FAILURES.has(reason)) throw error;
-    ctx.log.warning(
-      'Plan advisory read failed; omitting send time and planned Airspace Flow Programs',
-      {
-        advisoryNumber: advisory.number,
-        advisoryDate: advisory.date,
-        reason,
-      },
+    ctx.log.warning('Plan advisory read failed', {
+      advisoryNumber: advisory.number,
+      advisoryDate: advisory.date,
+      reason,
+    });
+    notices.push(
+      `${ADVISORY_FIELDS} are unavailable because FAA advisory ${reference} could not be read. Call faa_delays_get_advisory with its number and date for the reason and recovery guidance.`,
     );
-    return {
-      advisoryNotices: [
-        `Plan send time and planned Airspace Flow Programs are unavailable because FAA advisory ${reference} could not be read. Call faa_delays_get_advisory with its number and date for the reason and recovery guidance.`,
-      ],
-    };
+    return;
   }
+  if (!page.found) {
+    notices.push(
+      `${ADVISORY_FIELDS} are unavailable because the FAA advisories database has no page for ${reference}.`,
+    );
+    return;
+  }
+  const fields = parsePlanAdvisory(page.text ?? '', advisory.date);
+  if (!page.sentAt) {
+    notices.push(
+      `Plan send time is unavailable because FAA advisory ${reference} has no readable signature.`,
+    );
+  }
+  if (!fields.eventTime) {
+    notices.push(`FAA advisory ${reference} has no readable EVENT TIME line or event start.`);
+  } else if (!fields.eventStart) {
+    notices.push(
+      `The EVENT TIME line in FAA advisory ${reference} has no valid DD/HHMM event start.`,
+    );
+  }
+  for (const [section, name] of [
+    [fields.airspaceFlowProgramsPlanned, 'planned Airspace Flow Program'],
+    [fields.terminalConstraints, 'terminal constraints'],
+    [fields.enRouteConstraints, 'en-route constraints'],
+    [fields.runwayEquipmentReports, 'runway/equipment reports'],
+  ] as const) {
+    if (!section) notices.push(`FAA advisory ${reference} has no readable ${name} section.`);
+  }
+  return { ...fields, ...(page.sentAt && { sentAt: page.sentAt }) };
 }
 
 function renderPlanned(heading: string, items: TerminalPlannedItem[]): string[] {
@@ -123,7 +108,7 @@ function renderPlanned(heading: string, items: TerminalPlannedItem[]): string[] 
 export const getOperationsPlan = tool('faa_delays_get_operations_plan', {
   title: 'Get FAA Operations Plan',
   description:
-    "Get the FAA Command Center's current operations plan: terminal programs (possible ground stops and delay programs by airport) and en-route initiatives (route closures, severe-weather avoidance plans) expected later in the day, each with its planned UTC time and stated likelihood. Includes planned Airspace Flow Programs and the send time from the linked advisory when available, plus current ATCSCC announcements. The advisory reference opens the full plan text with faa_delays_get_advisory, including active constraints, runway closures, and the EVENT TIME line that dates planned items.",
+    "Get the FAA Command Center's current operations plan, including terminal programs, en-route initiatives, planned UTC times, stated likelihoods and ATCSCC announcements. The linked advisory supplies its send time, event window, constraints, runway/equipment reports and planned Airspace Flow Programs when available. Only timeDate dates a planned item. Use faa_delays_get_advisory with the advisory number and date for the full text.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({}),
   output: z.object({
@@ -137,28 +122,32 @@ export const getOperationsPlan = tool('faa_delays_get_operations_plan', {
       .string()
       .optional()
       .describe(
-        "When the FAA signed the plan advisory, ISO 8601 UTC, when available. Use the advisory's EVENT TIME line to date individual planned items.",
+        'When the FAA signed the plan advisory, ISO 8601 UTC. This dates the plan, independently of its event window and individual planned items.',
       ),
+    eventTime: z
+      .string()
+      .optional()
+      .describe('Event window as printed after EVENT TIME in the linked advisory.'),
+    eventStart: z
+      .string()
+      .optional()
+      .describe(
+        'ISO 8601 UTC start of the plan window, resolving DD/HHMM to the day nearest the advisory date. Never dates an individual planned item.',
+      ),
+    terminalConstraints: planSection('Terminal constraints'),
+    enRouteConstraints: planSection('En-route constraints'),
+    runwayEquipmentReports: planSection('Runway, equipment and possible system impact reports'),
     terminalPlanned: z
       .array(TerminalPlannedItemSchema)
       .describe(
-        'Terminal programs the FAA expects later today: possible ground stops and delay programs by airport, in plan order.',
+        'Possible ground stops and delay programs by airport, in plan order. The FAA can retain earlier items or include the following day.',
       ),
     enRoutePlanned: z
       .array(PlannedItemSchema)
       .describe(
-        'En-route initiatives the FAA expects later today: route closures, severe-weather avoidance plans (SWAP), and coded departure routes (CDRs), in plan order.',
+        'Planned en-route initiatives including route closures, severe-weather avoidance plans (SWAP), and coded departure routes (CDRs), in plan order.',
       ),
-    airspaceFlowProgramsPlanned: z
-      .array(
-        z
-          .string()
-          .describe('One FAA-authored line from the planned Airspace Flow Program section.'),
-      )
-      .optional()
-      .describe(
-        'Planned Airspace Flow Programs from the linked advisory, in FAA wording and order. An empty array means the FAA explicitly reports NONE. Absent when the linked advisory or this section could not be read.',
-      ),
+    airspaceFlowProgramsPlanned: planSection('Planned Airspace Flow Programs'),
     announcements: z
       .array(
         z
@@ -229,10 +218,13 @@ export const getOperationsPlan = tool('faa_delays_get_operations_plan', {
 
   async handler(_input, ctx) {
     const nas = getNasStatusService();
+    const advisoryNotices: string[] = [];
     const [planResult, announcementsResult] = await Promise.allSettled([
       nas.getOperationsPlan(ctx).then(async (plan) => {
         ctx.signal.throwIfAborted();
-        const advisory = plan.advisory ? await readPlanAdvisory(plan.advisory, ctx) : undefined;
+        const advisory = plan.advisory
+          ? await readPlanAdvisory(plan.advisory, ctx, advisoryNotices)
+          : undefined;
         return { plan, advisory };
       }),
       nas.getAnnouncements(ctx),
@@ -244,7 +236,6 @@ export const getOperationsPlan = tool('faa_delays_get_operations_plan', {
 
     ctx.signal.throwIfAborted();
     const { plan, advisory } = planResult.value;
-    const { sentAt, airspaceFlowProgramsPlanned } = advisory ?? {};
     const announcements =
       announcementsResult.status === 'fulfilled'
         ? announcementsResult.value.rows.map((text) => ({ text }))
@@ -260,11 +251,11 @@ export const getOperationsPlan = tool('faa_delays_get_operations_plan', {
         'The NAS Status feed lists no terminal or en-route planned programs. faa_delays_list_active_events shows what is active now.',
       );
     }
-    if (advisory) {
-      notices.push(...advisory.advisoryNotices);
+    if (plan.advisory) {
+      notices.push(...advisoryNotices);
     } else {
       notices.push(
-        'The feed carried no advisory link for this plan, so planned Airspace Flow Programs are unavailable.',
+        `The feed carried no advisory link for this plan. ${ADVISORY_FIELDS} are unavailable.`,
       );
     }
     if (announcementsResult.status === 'rejected') {
@@ -290,10 +281,9 @@ export const getOperationsPlan = tool('faa_delays_get_operations_plan', {
     return {
       fetchedAt: plan.fetchedAt,
       ...(plan.advisory && { advisory: plan.advisory }),
-      ...(sentAt && { sentAt }),
+      ...advisory,
       terminalPlanned: plan.terminalPlanned,
       enRoutePlanned: plan.enRoutePlanned,
-      ...(airspaceFlowProgramsPlanned && { airspaceFlowProgramsPlanned }),
       ...(announcements && { announcements }),
     };
   },
@@ -305,15 +295,22 @@ export const getOperationsPlan = tool('faa_delays_get_operations_plan', {
         ? `**Plan advisory:** ${advisoryLine(result.advisory)}${result.sentAt ? ` · sent ${result.sentAt}` : ''}`
         : '**Plan advisory:** none linked',
     );
+    if (result.eventTime) lines.push(`**Event time:** ${inline(result.eventTime)}`);
+    if (result.eventStart) lines.push(`**Event start:** ${result.eventStart}`);
     lines.push(...renderPlanned('Terminal planned', result.terminalPlanned));
     lines.push(...renderPlanned('En-route planned', result.enRoutePlanned));
-    if (result.airspaceFlowProgramsPlanned) {
-      const programs = result.airspaceFlowProgramsPlanned;
+    for (const [name, section] of [
+      ['Airspace flow programs planned', result.airspaceFlowProgramsPlanned],
+      ['Terminal constraints', result.terminalConstraints],
+      ['En-route constraints', result.enRouteConstraints],
+      ['Runway/equipment reports', result.runwayEquipmentReports],
+    ] as const) {
+      if (!section) continue;
       lines.push(
         '',
-        `## Airspace flow programs planned (${programs.length})`,
+        `## ${name} (${section.length})`,
         '',
-        programs.length === 0 ? 'None.' : fenced(programs.join('\n')),
+        section.length === 0 ? 'None.' : fenced(section.join('\n')),
       );
     }
     if (result.announcements) {

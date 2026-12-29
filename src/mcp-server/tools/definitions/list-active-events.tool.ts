@@ -123,7 +123,12 @@ const EventSchema = z
       .describe(
         'When a ground_delay_program began, before any revision (UTC ISO); absent on other types.',
       ),
-    endTime: z.string().optional().describe('End (UTC ISO).'),
+    endTime: z
+      .string()
+      .optional()
+      .describe(
+        'End (UTC ISO). For deicing this is when the FAA entry expires. Deicing may continue.',
+      ),
     updatedAt: z.string().optional().describe('Last FAA update (UTC ISO).'),
     closureText: z
       .string()
@@ -306,6 +311,8 @@ function airportRows(airport: AirportEvents, fetchedAt: string): SortableEvent[]
       eventType: 'deicing',
       ...base,
       ...(deicing.startedAt && { startTime: deicing.startedAt }),
+      ...(deicing.expiresAt && { endTime: deicing.expiresAt }),
+      ...(deicing.updatedAt && { updatedAt: deicing.updatedAt }),
     });
   }
   return rows;
@@ -616,7 +623,10 @@ export const listActiveEvents = tool('faa_delays_list_active_events', {
       if (event.probabilityOfExtension) {
         lines.push(`- Probability of extension: ${event.probabilityOfExtension}`);
       }
-      if (event.startTime || event.endTime) {
+      if (event.eventType === 'deicing' && event.endTime) {
+        if (event.startTime) lines.push(`- Started: ${inline(event.startTime)}`);
+        lines.push(`- Entry expires: ${inline(event.endTime)}`);
+      } else if (event.startTime || event.endTime) {
         lines.push(`- Window: ${span(event.startTime, event.endTime)}${dailyWindowSuffix(event)}`);
       }
       if (event.programStartTime) {

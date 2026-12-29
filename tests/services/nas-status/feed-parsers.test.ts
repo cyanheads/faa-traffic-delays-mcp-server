@@ -877,6 +877,14 @@ describe('parseAirportEvents', () => {
     });
   });
 
+  it.each([
+    [{ expTime: '2026-12-29T07:59:59Z' }, { expiresAt: '2026-12-29T07:59:59Z' }],
+    [{ updatedAt: '2026-12-28T18:05:27Z', expTime: null }, { updatedAt: '2026-12-28T18:05:27Z' }],
+    [{ expTime: 123, updatedAt: ' ', createdAt: '2026-12-28T18:05:24Z' }, {}],
+  ])('reads only the reported deicing times from %j', (deicing, expected) => {
+    expect(parseOneAirport({ deicing }).row.deicing).toStrictEqual(expected);
+  });
+
   it('reads deicing without an eventTime as present with no start', () => {
     expect(parseOneAirport({ deicing: { airportId: 'SEA' } }).row.deicing).toEqual({});
   });
@@ -1318,6 +1326,144 @@ describe('parseTerminalPlannedEvent', () => {
 });
 
 describe('parseOperationsPlan', () => {
+  it('keeps independent rows, including timed likelihoods and likelihoods across gaps', () => {
+    const { report, drift } = recorder();
+    const plan = parseOperationsPlan(
+      {
+        terminalPlanned: [
+          { event: 'SEA GROUND STOP' },
+          { event: 'MEM GROUND STOP' },
+          { event: 'POSSIBLE', time: '1500' },
+          { event: 'EXPECTED' },
+          { event: 'DEN GROUND STOP' },
+          { event: 'POSSIBLE', time: 1234 },
+          { event: 'DEN GROUND STOP' },
+          { event: 'AFTER 0200 POSSIBLE' },
+          { event: 'DEN GROUND STOP' },
+          { event: 'AFTER 22/0200 PROBABLE' },
+          { event: 'BOS GROUND STOP' },
+          {},
+          { event: 'EXPECTED' },
+          { event: 'SFO GROUND STOP' },
+        ],
+        enRoutePlanned: [{ event: 'PROBABLE' }],
+      },
+      report,
+    );
+    expect(plan.skippedRows).toBe(1);
+    expect(drift).toEqual([['operations-plan.terminalPlanned[].time', 'number']]);
+    expect(plan.terminalPlanned.map((item) => item.text)).toEqual([
+      'SEA GROUND STOP',
+      'MEM GROUND STOP',
+      'POSSIBLE',
+      'EXPECTED',
+      'DEN GROUND STOP',
+      'POSSIBLE',
+      'DEN GROUND STOP',
+      'AFTER 0200 POSSIBLE',
+      'DEN GROUND STOP',
+      'AFTER 22/0200 PROBABLE',
+      'BOS GROUND STOP',
+      'EXPECTED',
+      'SFO GROUND STOP',
+    ]);
+    expect(plan.enRoutePlanned).toEqual([{ text: 'PROBABLE', likelihood: 'probable' }]);
+  });
+
+  it('joins only the first standalone likelihood in each list before parsing', () => {
+    const plan = parseOperationsPlan(
+      {
+        terminalPlanned: [
+          { event: '-ASE/EGE/RIL/HDN/TEX GROUND STOP/DELAY PROGRAM/AFP ', time: 'AFTER 1500' },
+          { event: ' POSSIBLE ', time: '' },
+          { event: 'EXPECTED' },
+          { event: 'SEA GROUND STOP' },
+          { event: 'Probable', time: '  ' },
+        ],
+        enRoutePlanned: [{ event: 'AFTER 0200\t-GA ROUTES' }, { event: 'EXPECTED' }],
+      },
+      recorder().report,
+    );
+    expect(plan.terminalPlanned).toEqual([
+      {
+        airports: ['ASE', 'EGE', 'RIL', 'HDN', 'TEX'],
+        text: 'ASE/EGE/RIL/HDN/TEX GROUND STOP/DELAY PROGRAM/AFP POSSIBLE',
+        timeQualifier: 'after',
+        timeUtc: '1500',
+        likelihood: 'possible',
+      },
+      { text: 'EXPECTED', likelihood: 'expected' },
+      { airports: ['SEA'], text: 'SEA GROUND STOP Probable', likelihood: 'probable' },
+    ]);
+    expect(plan.enRoutePlanned).toEqual([
+      {
+        text: 'AFTER 0200 GA ROUTES EXPECTED',
+        timeQualifier: 'after',
+        timeUtc: '0200',
+        likelihood: 'expected',
+      },
+    ]);
+    expect(plan.skippedRows).toBe(0);
+  });
+
+  it('dates explicit days across year boundaries without dating an overriding clock', () => {
+    const plan = parseOperationsPlan(
+      {
+        link: '?advn=1&adv_date=01012027',
+        terminalPlanned: [
+          { event: 'UNTIL 31/2359\t-SEA/BFI GROUND STOP' },
+          { event: 'BY 02/0200\t-MEM GROUND STOP', time: '0300' },
+        ],
+        enRoutePlanned: [
+          { event: '-ROUTES', time: ' after  02/0000 ' },
+          { event: 'BETWEEN 01/2200 AND 02/0200 ROUTES' },
+          { event: 'ROUTES', time: 'BETWEEN 01/2200 AND 02/0200' },
+        ],
+      },
+      recorder().report,
+    );
+    expect(plan.terminalPlanned).toEqual([
+      {
+        airports: ['SEA', 'BFI'],
+        text: 'UNTIL 31/2359 SEA/BFI GROUND STOP',
+        timeDate: '2026-12-31',
+        timeQualifier: 'until',
+        timeUtc: '2359',
+      },
+      {
+        airports: ['MEM'],
+        text: 'BY 02/0200 MEM GROUND STOP',
+        timeQualifier: 'by',
+        timeUtc: '0300',
+      },
+    ]);
+    expect(plan.enRoutePlanned).toEqual([
+      { text: 'ROUTES', timeDate: '2027-01-02', timeQualifier: 'after', timeUtc: '0000' },
+      {
+        text: 'BETWEEN 01/2200 AND 02/0200 ROUTES',
+        timeDate: '2027-01-01',
+        timeQualifier: 'between',
+        timeUtc: '2200',
+      },
+      { text: 'ROUTES', timeUtc: 'BETWEEN 01/2200 AND 02/0200' },
+    ]);
+  });
+
+  it.each(['00/1200', '32/1200', '02/2400', '01/0060', '01/12000', '01/1200Z'])(
+    'preserves invalid dated time %s',
+    (clock) => {
+      const time = `AFTER ${clock}`;
+      const plan = parseOperationsPlan(
+        {
+          link: '?advn=1&adv_date=01012027',
+          enRoutePlanned: [{ time, event: 'ROUTES' }, { event: time }],
+        },
+        recorder().report,
+      );
+      expect(plan.enRoutePlanned).toEqual([{ text: 'ROUTES', timeUtc: time }, { text: time }]);
+    },
+  );
+
   it('keeps usable plan siblings and distinguishes malformed from absent/null sections', () => {
     const parsed = parseOperationsPlan(
       { terminalPlanned: 'unreadable', enRoutePlanned: [{ event: 'AFTER 1500 FCA005 EXPECTED' }] },

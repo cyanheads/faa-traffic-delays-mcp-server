@@ -64,7 +64,7 @@ export const PlannedItemSchema = z
     text: z
       .string()
       .describe(
-        'The planned item as the FAA wrote it, tabs flattened and the leading dash removed (FAA-authored).',
+        'FAA event text with tabs flattened, the leading dash removed and a wrapped likelihood joined to its program.',
       ),
     timeQualifier: z
       .enum(['after', 'until', 'by', 'between'])
@@ -72,11 +72,17 @@ export const PlannedItemSchema = z
       .describe(
         'How the planned time bounds the item, from the FAA time field or the start of the event text. For between, timeUtc is the start of the window and any end in the event stays in text.',
       ),
+    timeDate: z
+      .string()
+      .optional()
+      .describe(
+        'UTC date (YYYY-MM-DD) only for an explicit DD/HHMM clock. The day resolves to the nearest date to the plan advisory date, or the UTC fetch date without an advisory link.',
+      ),
     timeUtc: z
       .string()
       .optional()
       .describe(
-        "Planned time as HHMM UTC, with no date. Its day comes from the plan's event window (the EVENT TIME line of the plan advisory, read with faa_delays_get_advisory), which can start on the UTC day after the advisory date.",
+        'Planned clock in HHMM UTC, or the full FAA time field for a range or unrecognized value. Without timeDate the day is unknown, even with the advisory event window.',
       ),
     likelihood: z
       .enum(['possible', 'probable', 'expected'])
@@ -90,7 +96,7 @@ export const PlannedItemSchema = z
 /** `after 1100 UTC · possible` — the parsed time and likelihood of one planned item. */
 export function plannedMeta(item: z.infer<typeof PlannedItemSchema>): string {
   const time = item.timeUtc
-    ? `${item.timeQualifier ? `${item.timeQualifier} ` : ''}${inline(item.timeUtc)} UTC`
+    ? [item.timeQualifier, item.timeDate, inline(item.timeUtc), 'UTC'].filter(Boolean).join(' ')
     : undefined;
   const parts = [time, item.likelihood].filter(Boolean);
   return parts.length > 0 ? parts.join(' · ') : 'no time or likelihood stated';

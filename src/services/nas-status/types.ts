@@ -77,8 +77,11 @@ export interface Closure {
   updatedAt?: string;
 }
 
+/** Expiration applies to the FAA entry. The airport may still be deicing. */
 export interface Deicing {
+  expiresAt?: string;
   startedAt?: string;
+  updatedAt?: string;
 }
 
 export interface RunwayConfiguration {
@@ -136,6 +139,8 @@ export type Likelihood = 'possible' | 'probable' | 'expected';
 export interface PlannedItem {
   likelihood?: Likelihood;
   text: string;
+  /** UTC date only when the FAA includes a day with the clock. */
+  timeDate?: string;
   timeQualifier?: TimeQualifier;
   timeUtc?: string;
 }

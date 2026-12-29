@@ -549,6 +549,27 @@ describe('status', () => {
     expect(await statusOf(code)).toBe(expected);
   });
 
+  it('shows the expiration and last update of the FAA deicing entry independently of its start', async () => {
+    services.dispose();
+    const expTime = '2026-12-29T07:59:59Z';
+    const updatedAt = '2026-12-28T18:05:27Z';
+    setup({
+      'airport-events': [
+        { airportId: 'MSP', deicing: { eventTime: '2026-12-28T17:45:00Z', expTime, updatedAt } },
+        { airportId: 'ORD', deicing: { updatedAt } },
+      ],
+    });
+    const result = await run({ airports: ['KMSP', 'ORD'] });
+    expect(rowsOf(result).map((row) => row.deicing)).toEqual([
+      { startedAt: '2026-12-28T17:45:00Z', expiresAt: expTime, updatedAt },
+      { updatedAt },
+    ]);
+    const text = contentText(result);
+    expect(text).toContain('in effect since 2026-12-28T17:45:00Z');
+    expect(text).toContain(`Entry expires: ${expTime}`);
+    expect(text.split(`Updated: ${updatedAt}`)).toHaveLength(3);
+  });
+
   it('applies precedence closure > ground stop > GDP > delays > restrictions', async () => {
     const everything = {
       airportClosure: { text: 'CLOSED' },
@@ -1217,6 +1238,54 @@ describe('planned programs', () => {
   });
   const textsOf = (row: Row | undefined): string[] | undefined =>
     (row?.plannedPrograms as { text: string }[] | undefined)?.map((item) => item.text);
+
+  it('renders the joined likelihood and distinct explicit dates on both tools', async () => {
+    services.dispose();
+    const event = '-MEM GROUND STOP';
+    setup(
+      {
+        'operations-plan': {
+          terminalPlanned: [
+            { event, time: 'AFTER 14/0300' },
+            { event: 'POSSIBLE' },
+            { event: '-MEM GROUND STOP POSSIBLE', time: 'AFTER 15/0300' },
+            { event: '-MEM GROUND STOP POSSIBLE', time: 'AFTER 14/0300' },
+          ],
+          enRoutePlanned: [{ event: 'AFTER 14/0200\t-ROUTES' }, { event: 'EXPECTED' }],
+        },
+      },
+      '2022-05-13T19:01:00Z',
+    );
+    const item = {
+      text: 'MEM GROUND STOP POSSIBLE',
+      likelihood: 'possible',
+      timeQualifier: 'after',
+      timeUtc: '0300',
+    };
+    const first = { ...item, timeDate: '2022-05-14' };
+    const second = { ...item, timeDate: '2022-05-15' };
+    const planResult = await runToolContract(getOperationsPlan, {});
+    const airport = await run({ airports: ['KMEM'] });
+    expect(planResult.structuredContent).toMatchObject({
+      terminalPlanned: [first, second, first].map((program) => ({ ...program, airports: ['MEM'] })),
+      enRoutePlanned: [
+        {
+          text: 'AFTER 14/0200 ROUTES EXPECTED',
+          timeDate: '2022-05-14',
+          timeUtc: '0200',
+          likelihood: 'expected',
+        },
+      ],
+    });
+    expect(contentText(planResult)).toContain('after 2022-05-14 0200 UTC · expected');
+    expect(rowsOf(airport)[0]?.plannedPrograms).toEqual([first, second]);
+    for (const result of [planResult, airport]) {
+      const text = contentText(result);
+      expect(text).toContain('MEM GROUND STOP POSSIBLE');
+      expect(text).toContain('after 2022-05-14 0300 UTC · possible');
+      expect(text).toContain('after 2022-05-15 0300 UTC · possible');
+    }
+  });
 
   it('gives each row the plan items naming it, with the plan advisory, and [] when none do', async () => {
     const [bos, mia, fll, sea] = rowsOf(await run({ airports: ['BOS', 'MIA', 'FLL', 'SEA'] }));

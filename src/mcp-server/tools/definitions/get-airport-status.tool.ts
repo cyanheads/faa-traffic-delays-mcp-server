@@ -286,6 +286,14 @@ const RowSchema = z
     deicing: z
       .object({
         startedAt: z.string().optional().describe('When deicing began (UTC ISO).'),
+        expiresAt: z
+          .string()
+          .optional()
+          .describe('When the FAA entry expires (UTC ISO). Deicing may continue.'),
+        updatedAt: z
+          .string()
+          .optional()
+          .describe('Last FAA update to the deicing entry (UTC ISO).'),
       })
       .optional()
       .describe('A formal deicing program is in effect.'),
@@ -321,6 +329,7 @@ function plannedByAirport(plan: OperationsPlan): Map<string, PlannedProgram[]> |
         programs.some(
           (seen) =>
             seen.text === item.text &&
+            seen.timeDate === item.timeDate &&
             seen.timeUtc === item.timeUtc &&
             seen.timeQualifier === item.timeQualifier,
         )
@@ -791,11 +800,12 @@ export const getAirportStatus = tool('faa_delays_get_airport_status', {
         lines.push('', ...renderClosure(`Closure NOTAM${number}`, label, notam));
       }
 
-      if (row.deicing)
-        lines.push(
-          '',
-          `**Deicing:** in effect since ${row.deicing.startedAt ? inline(row.deicing.startedAt) : 'unknown'}`,
-        );
+      if (row.deicing) {
+        const { startedAt, expiresAt, updatedAt } = row.deicing;
+        lines.push('', `**Deicing:** in effect since ${startedAt ? inline(startedAt) : 'unknown'}`);
+        if (expiresAt) lines.push(`- Entry expires: ${inline(expiresAt)}`);
+        if (updatedAt) lines.push(`- Updated: ${inline(updatedAt)}`);
+      }
 
       if (row.plannedPrograms) lines.push('', ...renderPlannedPrograms(row.plannedPrograms));
     }

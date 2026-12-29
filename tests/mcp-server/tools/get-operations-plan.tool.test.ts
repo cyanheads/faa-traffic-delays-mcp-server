@@ -278,11 +278,24 @@ describe('plan', () => {
     services.dispose();
     setup({ 'operations-plan': historicalPlan }, () =>
       htmlResponse(
-        '<PRE>AIRSPACE FLOW PROGRAM(S) PLANNED:\nNONE\n040025-041000\n26/11/04 00:25 DCCOPS</PRE>',
+        '<PRE>EVENT TIME: 04/0100 - AND LATER\nTERMINAL CONSTRAINTS:\nNONE\nEN ROUTE CONSTRAINTS:\nNONE\nRUNWAY/EQUIPMENT/POSSIBLE SYSTEM IMPACT REPORTS(SIRs):\nNONE\nAIRSPACE FLOW PROGRAM(S) PLANNED:\nNONE\n040025-041000\n26/11/04 00:25 DCCOPS</PRE>',
       ),
     );
 
-    expect(structured(await run()).notice).toBeUndefined();
+    const result = await run();
+    expect(structured(result).notice).toBeUndefined();
+    expect(result.structuredContent).toMatchObject({
+      terminalConstraints: [],
+      enRouteConstraints: [],
+      runwayEquipmentReports: [],
+    });
+    for (const title of [
+      'Terminal constraints',
+      'En-route constraints',
+      'Runway/equipment reports',
+    ]) {
+      expect(contentText(result)).toContain(`## ${title} (0)\n\nNone.`);
+    }
   });
 
   it('notes an empty plan on the zero-result page', async () => {
@@ -325,9 +338,21 @@ describe('plan', () => {
     expect(structured(result).advisory).toBeUndefined();
     expect(structured(result)).not.toHaveProperty('sentAt');
     expect(structured(result)).not.toHaveProperty('airspaceFlowProgramsPlanned');
-    expect(structured(result).notice).toBe(
-      'The feed carried no advisory link for this plan, so planned Airspace Flow Programs are unavailable.',
-    );
+    expect(structured(result).notice).toContain('The feed carried no advisory link for this plan');
+    for (const field of [
+      'terminalConstraints',
+      'enRouteConstraints',
+      'runwayEquipmentReports',
+      'eventTime',
+      'eventStart',
+    ]) {
+      expect(result.structuredContent).not.toHaveProperty(field);
+    }
+    for (const text of [structured(result).notice, contentText(result)]) {
+      expect(text).toContain(
+        'send time, event window, terminal and en-route constraints, runway/equipment reports and planned Airspace Flow Programs',
+      );
+    }
     expect(contentText(result)).toContain('**Plan advisory:** none linked');
     expect(
       harness.calls.every(({ request }) => new URL(request.url).host === 'nasstatus.faa.gov'),
@@ -359,12 +384,11 @@ describe('plan', () => {
     );
   });
 
-  it('describes timeUtc as dated by the plan event window, not the advisory date', () => {
+  it('leaves an undated timeUtc undated even with a plan event window', () => {
     const description = getOperationsPlan.output.shape.terminalPlanned.element.shape.timeUtc
       .description as string;
 
-    expect(description).toContain('EVENT TIME');
-    expect(description).toContain('UTC day after the advisory date');
+    expect(description).toContain('Without timeDate the day is unknown');
     expect(description).not.toContain('covers the UTC day of its advisory');
   });
 
@@ -420,6 +444,19 @@ describe('plan', () => {
 });
 
 describe('plan advisory send time', () => {
+  it('preserves an undated clock preceding the event window and the advisory signature', async () => {
+    services.dispose();
+    setup({ 'operations-plan': historicalPlan }, () =>
+      htmlResponse(
+        '<PRE>EVENT TIME: 04/1300 - AND LATER\n040025-041000\n26/11/04 00:25 DCCOPS</PRE>',
+      ),
+    );
+    const result = await run();
+    expect(structured(result).terminalPlanned).toEqual([historicalItem]);
+    expect(structured(result).sentAt).toBe('2026-11-04T00:25:00Z');
+    expect(contentText(result)).toContain('1. until 0500 UTC · probable · airports: MEM');
+  });
+
   it('returns a readable signature for an archived plan layout with no AFP heading', async () => {
     const result = await run();
 
@@ -479,6 +516,20 @@ describe('plan advisory send time', () => {
     expect(data.notice).toContain('ADVZY 3 (2026-11-04)');
     expect(data.notice).toContain(notice);
     expect(contentText(result)).toContain(notice);
+    for (const field of [
+      'eventTime',
+      'eventStart',
+      'terminalConstraints',
+      'enRouteConstraints',
+      'runwayEquipmentReports',
+    ]) {
+      expect(data).not.toHaveProperty(field);
+    }
+    for (const message of [data.notice, contentText(result)]) {
+      expect(message).toMatch(/event window|EVENT TIME/);
+      expect(message).toMatch(/terminal (?:and en-route )?constraints/);
+      expect(message).toContain('runway/equipment reports');
+    }
     if (notice === 'could not be read') {
       expect(contentText(result)).toContain('faa_delays_get_advisory');
     }
@@ -537,6 +588,107 @@ describe('plan advisory send time', () => {
     expect(structured(later).sentAt).toBe('2026-11-04T00:25:00Z');
     expect(callsTo(harness, historicalAdvisory)).toBe(1);
   });
+});
+
+describe('plan event window and constraint sections', () => {
+  it('recognizes parenthesized headings and leaves lines in their published section', async () => {
+    services.dispose();
+    setup({ 'operations-plan': historicalPlan }, () =>
+      htmlResponse(
+        '<PRE>TERMINAL CONSTRAINT(S):\nATL -TSRA\n\nBOS - RWY 14/32 CLOSED\nEN ROUTE CONSTRAINT(S):\nZMA - WIND\n1. ROUTES\nUNTIL 0430 -EWR WIND\nNEXT PLANNING TELCON: 0115Z</PRE>',
+      ),
+    );
+    const result = await run();
+    expect(result.structuredContent).toMatchObject({
+      terminalConstraints: ['ATL -TSRA', 'BOS - RWY 14/32 CLOSED'],
+      enRouteConstraints: ['ZMA - WIND'],
+    });
+    expect(result.structuredContent).not.toHaveProperty('runwayEquipmentReports');
+    expect(contentText(result)).toContain('BOS - RWY 14/32 CLOSED');
+    expect(contentText(result)).not.toContain('EWR WIND');
+  });
+
+  it('dates the printed window across a month boundary without a signature or an extra request', async () => {
+    services.dispose();
+    const harness = setup({ 'operations-plan': historicalPlan }, () =>
+      htmlResponse(
+        '<PRE>EVENT TIME: 31/2359 - AND LATER\r\nTERMINAL CONSTRAINTS:\r\nDTW - RA/SN\r\nSLC - SN\r\nTERMINAL ACTIVE:\r\nUNTIL 0259 -SAN GDP\r\nEN ROUTE CONSTRAINTS:\r\nNAS - HIGH SNOWBIRD VOLUME\r\nEN ROUTE ACTIVE:\r\nNONE\r\nRUNWAY/EQUIPMENT/POSSIBLE SYSTEM IMPACT REPORTS(SIRs):\r\nHOU - RWY 04/22 CLOSED UNTIL 12/31/26 0359Z\r\n\t[continued](url)  \r\nNEXT PLANNING WEBINAR: 1215Z</PRE>',
+      ),
+    );
+    const result = await run();
+    expect(callsTo(harness, historicalAdvisory)).toBe(1);
+    expect(result.structuredContent).toMatchObject({
+      eventTime: '31/2359 - AND LATER',
+      eventStart: '2026-10-31T23:59:00Z',
+      terminalConstraints: ['DTW - RA/SN', 'SLC - SN'],
+      enRouteConstraints: ['NAS - HIGH SNOWBIRD VOLUME'],
+      runwayEquipmentReports: [
+        'HOU - RWY 04/22 CLOSED UNTIL 12/31/26 0359Z',
+        '\t[continued](url)  ',
+      ],
+    });
+    expect(result.structuredContent).not.toHaveProperty('sentAt');
+    expect(structured(result).notice).toContain('has no readable signature');
+    const text = contentText(result);
+    expect(text).toContain('31/2359 - AND LATER');
+    expect(text).toContain('2026-10-31T23:59:00Z');
+    expect(
+      commonmark
+        .parse(text, {})
+        .filter((token) => token.type === 'fence')
+        .map((token) => token.content),
+    ).toEqual([
+      'DTW - RA/SN\nSLC - SN\n',
+      'NAS - HIGH SNOWBIRD VOLUME\n',
+      'HOU - RWY 04/22 CLOSED UNTIL 12/31/26 0359Z\n\t[continued](url)  \n',
+    ]);
+  });
+
+  it('keeps the 2004 ENROUTE continuation and stops at the numbered routes heading', async () => {
+    services.dispose();
+    setup({ 'operations-plan': historicalPlan }, () =>
+      htmlResponse(readFixture('advisory-ops-plan-2004.page')),
+    );
+    const result = await run();
+    expect(result.structuredContent).toMatchObject({
+      enRouteConstraints: [
+        'ZNY/ZDC/ZJX/ZMA/ZOB/ZID/ZTL/ZME/ZFW/ZHU/ZMP/ZDV/ZAB-TSTMS',
+        'ZJX/ZMA-MILITARY ACTIVITY CLOSES AR6 TO TPA/MCO UNTIL',
+        '        06/22/04. SEE NOTAMS.',
+      ],
+    });
+    expect(result.structuredContent).not.toHaveProperty('eventTime');
+    expect(result.structuredContent).not.toHaveProperty('eventStart');
+    expect(structured(result).notice).toContain('EVENT TIME');
+    expect(contentText(result)).not.toContain('1. ROUTES');
+  });
+
+  it.each(['00/0000', '32/0000', '04/2400', '04/0160', '04/12345', 'TBD'])(
+    'keeps %s as printed and omits only the unreadable fields',
+    async (value) => {
+      services.dispose();
+      setup({ 'operations-plan': historicalPlan }, () =>
+        htmlResponse(
+          `<PRE>EVENT TIME: ${value}\nTERMINAL CONSTRAINT(S):\nNONE\nDTW - SN\nEN ROUTE CONSTRAINT(S):\n\nRUNWAY/EQUIPMENT/SYSTEM IMPACT REPORTS (SIRs):\nBOS - RWY CLOSED\n040025-041000\n26/11/04 00:25 DCCOPS</PRE>`,
+        ),
+      );
+      const result = await run();
+      expect(result.structuredContent).toMatchObject({
+        eventTime: value,
+        runwayEquipmentReports: ['BOS - RWY CLOSED'],
+        sentAt: '2026-11-04T00:25:00Z',
+      });
+      expect(contentText(result)).toContain(value);
+      for (const field of ['eventStart', 'terminalConstraints', 'enRouteConstraints']) {
+        expect(result.structuredContent).not.toHaveProperty(field);
+      }
+      for (const text of [structured(result).notice, contentText(result)]) {
+        expect(text).toContain('event start');
+        expect(text).toContain('terminal constraints');
+        expect(text).toContain('en-route constraints');
+      }
+    },
+  );
 });
 
 describe('planned Airspace Flow Programs', () => {
